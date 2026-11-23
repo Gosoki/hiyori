@@ -1,4 +1,5 @@
-"""雨雲レーダー: frame selection from JMA's target-time lists, and the tile proxy.
+"""雨雲レーダー: frame selection from JMA's target-time lists, the tile fetcher and
+the images stitched from the tiles.
 
 Offline: the target-time lists are hand-built in the shape JMA serves (captured
 2026-11-22), and every upstream fetch is replaced. The one `live` test checks the
@@ -6,9 +7,11 @@ real indexes still look like that.
 """
 import asyncio
 import datetime
+import io
 
 import httpx
 import pytest
+from PIL import Image
 
 import config
 import main
@@ -63,6 +66,7 @@ def rasrf_list():
 def _reset():
     def clear():
         radar.cache.clear()
+        radar.images.clear()
         radar._inflight.clear()
         radar._failing = False
         radar._down_until.clear()
@@ -117,16 +121,16 @@ def test_frames_past_hour_then_nowcast_then_hourly_forecast():
     assert [f["kind"] for f in frames] == ["obs"] * 7 + ["fcst"] * 11
 
 
-def test_tiles_carry_their_own_basetime_and_member():
+def test_layers_carry_their_own_basetime_and_member():
     frames = radar.build_frames(n1_list(), n2_list(), rasrf_list())["frames"]
-    assert frames[0]["tile"] == "/api/radar/tile/nowc/none/20261122110500/20261122110500"
-    assert frames[6]["tile"] == "/api/radar/tile/nowc/none/20261122120500/20261122120500"
-    assert frames[7]["tile"] == "/api/radar/tile/nowc/none/20261122120500/20261122121500"
-    assert frames[12]["tile"] == "/api/radar/tile/nowc/none/20261122120500/20261122130500"
+    assert frames[0]["layer"] == "nowc/none/20261122110500/20261122110500"
+    assert frames[6]["layer"] == "nowc/none/20261122120500/20261122120500"
+    assert frames[7]["layer"] == "nowc/none/20261122120500/20261122121500"
+    assert frames[12]["layer"] == "nowc/none/20261122120500/20261122130500"
     # the complete 12:00 run, not the newer one-frame 12:10 run, and its member is
     # "immed" — "none" in that URL segment is a 404 upstream
-    assert frames[13]["tile"] == "/api/radar/tile/rasrf/immed/20261122120000/20261122140000"
-    assert frames[-1]["tile"] == "/api/radar/tile/rasrf/immed/20261122120000/20261122180000"
+    assert frames[13]["layer"] == "rasrf/immed/20261122120000/20261122140000"
+    assert frames[-1]["layer"] == "rasrf/immed/20261122120000/20261122180000"
 
 
 def test_frames_are_strictly_increasing_and_never_overlap_the_nowcast():
@@ -168,7 +172,7 @@ def test_forecast_grid_follows_the_newest_observation_when_n2_lags():
     assert times(fcst) == ["2026-11-22T21:20:00+09:00", "2026-11-22T21:30:00+09:00",
                            "2026-11-22T21:40:00+09:00", "2026-11-22T21:50:00+09:00",
                            "2026-11-22T22:00:00+09:00"]
-    assert all("/20261122120500/" in f["tile"] for f in fcst)
+    assert all("/20261122120500/" in f["layer"] for f in fcst)
 
 
 def test_horizon_follows_radar_hours(monkeypatch):
@@ -181,22 +185,22 @@ def test_immed_run_is_preferred_over_a_newer_hourly_run():
     b = datetime.datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
     rasrf = rasrf_run(b, "none", [0, *range(7, 16)]) + rasrf_run(b - mins(10), "immed", range(0, 7))
     frames = radar.build_frames(n1_list(), n2_list(), rasrf)["frames"]
-    assert frames[13]["tile"] == "/api/radar/tile/rasrf/immed/20261122115000/20261122135000"
+    assert frames[13]["layer"] == "rasrf/immed/20261122115000/20261122135000"
 
 
 def test_hourly_run_is_the_fallback_and_keeps_member_none(monkeypatch):
     monkeypatch.setattr(config, "RADAR_HOURS", 15)
     b = datetime.datetime(2026, 11, 22, 11, 0, tzinfo=UTC)
     rasrf = rasrf_run(b + mins(70), "immed", [0]) + rasrf_run(b, "none", [0, *range(8, 16)])
-    rain = [f for f in radar.build_frames(n1_list(), n2_list(), rasrf)["frames"] if "/rasrf/" in f["tile"]]
-    assert rain and all(f["tile"].startswith("/api/radar/tile/rasrf/none/20261122110000/") for f in rain)
+    rain = [f for f in radar.build_frames(n1_list(), n2_list(), rasrf)["frames"] if f["layer"].startswith("rasrf/")]
+    assert rain and all(f["layer"].startswith("rasrf/none/20261122110000/") for f in rain)
     assert times(rain)[0] == "2026-11-23T04:00:00+09:00"            # +8 h of the run
 
 
 def test_no_complete_rasrf_run_leaves_just_the_nowcast():
     b = datetime.datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
     frames = radar.build_frames(n1_list(), n2_list(), rasrf_run(b, "immed", [0, 1, 2]))["frames"]
-    assert len(frames) == 13 and "/rasrf/" not in frames[-1]["tile"]
+    assert len(frames) == 13 and not frames[-1]["layer"].startswith("rasrf/")
 
 
 def test_junk_entries_are_ignored():
@@ -206,7 +210,7 @@ def test_junk_entries_are_ignored():
                              "member": "../../x", "elements": ["rasrf"]}]
     out = radar.build_frames(n1, n2_list() + [{"basetime": None}], rasrf)
     assert len(out["frames"]) == 18
-    assert all("../" not in f["tile"] for f in out["frames"])
+    assert all("../" not in f["layer"] for f in out["frames"])
 
 
 def test_no_observation_at_all_is_an_error_not_an_empty_list():
@@ -244,15 +248,15 @@ def fake_lists(monkeypatch, fail=False):
     return calls
 
 
-def test_frames_route_centres_on_the_city_and_shares_one_cache(client, monkeypatch):
+def test_frames_route_names_the_city_and_shares_one_cache(client, monkeypatch):
     calls = fake_lists(monkeypatch)
     osaka = get(client, "/api/radar/frames", params={"city": "osaka"}).json()
     junk = get(client, "/api/radar/frames", params={"city": "../../nope"}).json()
-    default = next(c for c in config.CITIES if c["id"] == config.DEFAULT_CITY)
-    assert (osaka["lat"], osaka["lon"]) == (34.69, 135.50)
-    assert (junk["lat"], junk["lon"]) == (config.CITIES[0]["lat"], config.CITIES[0]["lon"])
-    assert (get(client, "/api/radar/frames").json()["lat"]) == default["lat"]
-    assert osaka["zoom"] == config.RADAR_ZOOM and osaka["now"] == 6 and len(osaka["frames"]) == 18
+    assert set(osaka) == {"city", "now", "frames"}
+    assert osaka["city"] == "osaka"
+    assert junk["city"] == config.CITIES[0]["id"]
+    assert get(client, "/api/radar/frames").json()["city"] == config.DEFAULT_CITY
+    assert osaka["now"] == 6 and len(osaka["frames"]) == 18
     assert osaka["frames"] == junk["frames"]
     assert len(calls) == 3, "the frame list is country-wide: one fetch, whatever the city"
     assert set(main.radar_feed.cache) == {"jma"}
@@ -262,7 +266,7 @@ def test_frames_route_cold_failure_is_an_empty_list_not_an_error(client, monkeyp
     fake_lists(monkeypatch, fail=True)
     r = get(client, "/api/radar/frames")
     assert r.status_code == 200
-    assert r.json()["frames"] == [] and r.json()["zoom"] == config.RADAR_ZOOM
+    assert r.json()["frames"] == [] and r.json()["city"] == config.DEFAULT_CITY
 
 
 def test_frames_route_keeps_last_good(client, monkeypatch):
@@ -348,10 +352,10 @@ def test_quake_outlook_is_immed_to_6h_then_hourly_to_12h():
     assert quake_times(frames) == ["22:00", "23:00", "00:00", "01:00", "02:00", "03:00",
                                    "04:00", "05:00", "06:00", "07:00", "08:00", "09:00"]
     assert [f["coarse"] for f in frames] == [False] * 6 + [True] * 6
-    assert frames[0]["tile"] == "/api/radar/tile/rasrf/immed/20261122120000/20261122130000"
-    assert frames[5]["tile"] == "/api/radar/tile/rasrf/immed/20261122120000/20261122180000"
-    assert frames[6]["tile"] == "/api/radar/tile/rasrf/none/20261122110000/20261122190000"
-    assert frames[-1]["tile"] == "/api/radar/tile/rasrf/none/20261122110000/20261123000000"
+    assert frames[0]["image"] == "/api/radar/outlook/immed/20261122120000/20261122130000.png"
+    assert frames[5]["image"] == "/api/radar/outlook/immed/20261122120000/20261122180000.png"
+    assert frames[6]["image"] == "/api/radar/outlook/none/20261122110000/20261122190000.png"
+    assert frames[-1]["image"] == "/api/radar/outlook/none/20261122110000/20261123000000.png"
     assert times(frames) == sorted(times(frames)) and len(set(times(frames))) == 12
     assert all(f["time"].endswith("+09:00") for f in frames)
 
@@ -365,7 +369,7 @@ def test_quake_outlook_skips_hourly_runs_that_stop_short_of_the_horizon():
     frames = radar.build_quake_frames(rasrf, NEWEST)
     coarse = [f for f in frames if f["coarse"]]
     assert len(coarse) == 6
-    assert all("/rasrf/none/20261122100000/" in f["tile"] for f in coarse)
+    assert all(f["image"].startswith("/api/radar/outlook/none/20261122100000/") for f in coarse)
 
 
 def test_quake_outlook_keeps_the_hourly_part_hourly():
@@ -404,10 +408,10 @@ def test_quake_route_shape_and_shared_cache(client, monkeypatch):
     r = get(client, "/api/radar/quake")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"zoom", "frames"} and body["zoom"] == config.RADAR_QUAKE_ZOOM == 6
+    assert set(body) == {"box", "frames"} and body["box"] == list(radar.QUAKE_BOX)
     assert len(body["frames"]) == 12
-    assert all(set(f) == {"time", "tile", "coarse"} for f in body["frames"])
-    assert all(f["tile"].startswith("/api/radar/tile/rasrf/") for f in body["frames"])
+    assert all(set(f) == {"time", "image", "coarse"} for f in body["frames"])
+    assert all(f["image"].startswith("/api/radar/outlook/") for f in body["frames"])
     get(client, "/api/radar/frames")
     assert len(calls) == 3, "the quake outlook rides on the radar's own cached lists"
     assert "quake" not in get(client, "/api/radar/frames").json()
@@ -416,7 +420,7 @@ def test_quake_route_shape_and_shared_cache(client, monkeypatch):
 def test_quake_route_failure_is_an_empty_list(client, monkeypatch, clock):
     fake_lists(monkeypatch, fail=True)
     r = get(client, "/api/radar/quake")
-    assert r.status_code == 200 and r.json() == {"zoom": 6, "frames": []}
+    assert r.status_code == 200 and r.json() == {"box": list(radar.QUAKE_BOX), "frames": []}
     fake_lists(monkeypatch)
     main.radar_feed.fail_ts.clear()
     assert get(client, "/api/radar/quake").json()["frames"]
@@ -425,22 +429,89 @@ def test_quake_route_failure_is_an_empty_list(client, monkeypatch, clock):
 
 
 # --------------------------------------------------------------------------
-# Tile routes
+# Tile URLs: what may ever be asked upstream
 # --------------------------------------------------------------------------
 Z = str(config.RADAR_ZOOM)
+NZ = str(config.RADAR_QUAKE_ZOOM)
 X, Y = 227, 100          # Tokyo at z8
-RAIN = "/api/radar/tile/nowc/none/20261122120500/20261122120500"
+B = "20261122120500"
 PNG = radar.PNG_MAGIC + b"\x00" * 400
+
+
+@pytest.mark.parametrize("args", [
+    ("foo", "none", B, B, Z, str(X), str(Y)),                       # product
+    ("nowc", "immed", B, B, Z, str(X), str(Y)),                     # nowc is none only
+    ("rasrf", "xx", B, B, Z, str(X), str(Y)),                       # member
+    ("nowc", "none", B[:-1], B, Z, str(X), str(Y)),                 # 13 digits
+    ("nowc", "none", B, B[:-1] + "a", Z, str(X), str(Y)),
+    ("nowc", "none", B + "0", B, Z, str(X), str(Y)),                # 15 digits
+    ("nowc", "none", B, B, "7", str(X // 2), str(Y // 2)),          # zoom
+    ("nowc", "none", B, B, "9", str(X * 2), str(Y * 2)),
+    ("nowc", "none", B, B, "5", "27", "12"),
+    ("nowc", "none", B, B, Z, "0", "0"), ("nowc", "none", B, B, Z, str(X), "0"),     # outside Japan
+    ("nowc", "none", B, B, Z, "210", str(Y)), ("nowc", "none", B, B, Z, "239", str(Y)),
+    ("nowc", "none", B, B, Z, str(X), "115"), ("nowc", "none", B, B, Z, str(X), "85"),
+    ("nowc", "none", B, B, NZ, "51", "24"), ("nowc", "none", B, B, NZ, "60", "24"),
+    ("nowc", "none", B, B, NZ, "55", "20"), ("nowc", "none", B, B, NZ, "55", "29"),
+    ("nowc", "none", B, B, Z, "-1", str(Y)), ("nowc", "none", B, B, Z, str(X), "1e2"),
+    ("nowc", "none", B, B, Z, str(X), "１００"),
+])
+def test_invalid_rain_tiles_have_no_url(args):
+    assert radar.rain_tile_url(*args) is None
+
+
+@pytest.mark.parametrize("zxy", [("7", str(X), str(Y)), (Z, "300", str(Y)), (Z, str(X), "x"),
+                                 (NZ, "56", "25"), ("5", "27", "12"), (Z, str(X), f"0{Y}0")])
+def test_base_tiles_are_z8_over_japan_only(zxy):
+    assert radar.base_tile_url(*zxy) is None
+
+
+def test_tile_urls():
+    assert radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y)) == \
+        f"https://www.jma.go.jp/bosai/jmatile/data/nowc/{B}/none/{B}/surf/hrpns/{Z}/{X}/{Y}.png"
+    # a 降水短時間予報 run's URL carries its member
+    assert radar.rain_tile_url("rasrf", "immed", "20261122120000", "20261122140000", Z, str(X), str(Y)) == \
+        f"https://www.jma.go.jp/bosai/jmatile/data/rasrf/20261122120000/immed/20261122140000/surf/rasrf/{Z}/{X}/{Y}.png"
+    assert radar.base_tile_url(Z, str(X), str(Y)) == f"https://cyberjapandata.gsi.go.jp/xyz/pale/{Z}/{X}/{Y}.png"
+    for x, y in ((211, 86), (238, 114), (211, 114), (238, 86)):     # lon 118/156, lat 50/18 at z8
+        assert radar.rain_tile_url("nowc", "none", B, B, Z, str(x), str(y)), (x, y)
+    for x in range(54, 58):                                           # z6: main islands to Okinawa 本島
+        for y in range(22, 28):
+            assert radar.rain_tile_url("rasrf", "immed", B, B, NZ, str(x), str(y)), (x, y)
+
+
+# --------------------------------------------------------------------------
+# Stitched images
+# --------------------------------------------------------------------------
+def png(color, mode="RGBA", block=None):
+    """A 256-px tile PNG: all `color`, or transparent with `color` only in `block`
+    (x0, y0, x1, y1)."""
+    if block is None:
+        im = Image.new(mode, (256, 256), color)
+    else:
+        im = Image.new(mode, (256, 256), (0, 0, 0, 0))
+        im.paste(Image.new(mode, (block[2] - block[0], block[3] - block[1]), color), block[:2])
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+RED, CLEAR = png((255, 0, 0, 255)), png((0, 0, 0, 0))
+PAPER = png((255, 255, 255), "RGB")
+TOKYO = next(c for c in config.CITIES if c["id"] == "tokyo")
+VIEW = "/api/radar/view/tokyo/1280x832"
+LAYER = f"nowc/none/{B}/{B}"
 
 
 @pytest.fixture
 def upstream(monkeypatch):
-    """Replaces the network: `answers[url]` is (status, body) or an exception."""
-    state = {"calls": [], "answers": {}, "default": (200, PNG)}
+    """Replaces the network: `answers[url]` is (status, body) or an exception;
+    anything else is a transparent rain tile / a blank base-map tile."""
+    state = {"calls": [], "answers": {}}
 
     async def fake(url):
         state["calls"].append(url)
-        ans = state["answers"].get(url, state["default"])
+        ans = state["answers"].get(url, (200, PAPER if "gsi" in url else CLEAR))
         if isinstance(ans, Exception):
             raise ans
         return ans
@@ -448,125 +519,157 @@ def upstream(monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("path", [
-    f"/api/radar/tile/foo/none/20261122120500/20261122120500/{Z}/{X}/{Y}.png",       # product
-    f"/api/radar/tile/nowc/immed/20261122120500/20261122120500/{Z}/{X}/{Y}.png",     # nowc is none only
-    f"/api/radar/tile/rasrf/xx/20261122120000/20261122140000/{Z}/{X}/{Y}.png",       # member
-    f"/api/radar/tile/nowc/none/2026112212050/20261122120500/{Z}/{X}/{Y}.png",        # 13 digits
-    f"/api/radar/tile/nowc/none/20261122120500/2026112212050a/{Z}/{X}/{Y}.png",
-    f"/api/radar/tile/nowc/none/202611221205000/20261122120500/{Z}/{X}/{Y}.png",      # 15 digits
-    f"{RAIN}/7/{X // 2}/{Y // 2}.png", f"{RAIN}/9/{X * 2}/{Y * 2}.png",               # zoom
-    f"{RAIN}/{Z}/0/0.png", f"{RAIN}/{Z}/{X}/0.png", f"{RAIN}/{Z}/210/{Y}.png",       # outside Japan
-    f"{RAIN}/{Z}/239/{Y}.png", f"{RAIN}/{Z}/{X}/115.png", f"{RAIN}/{Z}/{X}/85.png",
-    f"{RAIN}/{Z}/-1/{Y}.png", f"{RAIN}/{Z}/{X}/1e2.png", f"{RAIN}/{Z}/{X}/%EF%BC%91%EF%BC%90%EF%BC%90.png",
-    f"{RAIN}/{Z}/{X}/{Y}.jpg", f"{RAIN}/{Z}/{X}/{Y}",
-    f"/api/radar/base/7/{X}/{Y}.png", f"/api/radar/base/{Z}/300/{Y}.png", f"/api/radar/base/{Z}/{X}/x.png",
-    f"/api/radar/base/{Z}/{X}/{Y}.png/..", f"/api/radar/base/{Z}/{X}/0{Y}0.png",
-])
-def test_invalid_tile_requests_404_without_touching_upstream(client, upstream, path):
-    assert get(client, path).status_code == 404
-    assert upstream["calls"] == []
+def city_tile(city, z=config.RADAR_ZOOM):
+    """(tile x, tile y, pixel x, pixel y within it) of a city at zoom z."""
+    n = 1 << z
+    fx, fy = (city["lon"] + 180) / 360 * n, radar._merc_y(city["lat"], n)
+    return int(fx), int(fy), int((fx % 1) * 256), int((fy % 1) * 256)
 
 
-def test_bbox_edges_are_served(client, upstream):
-    for x, y in ((211, 86), (238, 114), (211, 114), (238, 86)):     # lon 118/156, lat 50/18 at z8
-        assert get(client, f"{RAIN}/{Z}/{x}/{y}.png").status_code == 200, (x, y)
+def image(r):
+    return Image.open(io.BytesIO(r.content))
 
 
-NZ = config.RADAR_QUAKE_ZOOM
-
-
-def test_quake_overlay_z6_tiles_are_served(client, upstream):
-    """The earthquake map's rain tiles over Japan (x 54..57, y 22..27 at z6: the four
-    main islands to Okinawa 本島) pass the same validation as the radar's z8 ones."""
-    tiles = [(x, y) for x in range(54, 58) for y in range(22, 28)]
-    assert NZ == 6
-    for x, y in tiles:
-        assert get(client, f"{RAIN}/{NZ}/{x}/{y}.png").status_code == 200, (x, y)
-    assert upstream["calls"][0] == \
-        f"https://www.jma.go.jp/bosai/jmatile/data/nowc/20261122120500/none/20261122120500/surf/hrpns/{NZ}/54/22.png"
-    assert len(upstream["calls"]) == len(tiles)
-
-
-@pytest.mark.parametrize("path", [
-    f"{RAIN}/{NZ}/51/24.png", f"{RAIN}/{NZ}/60/24.png",                  # z6 outside Japan (x 52..59)
-    f"{RAIN}/{NZ}/55/20.png", f"{RAIN}/{NZ}/55/29.png",                  # (y 21..28)
-    f"/api/radar/base/{NZ}/0/0.png", f"/api/radar/base/{NZ}/{X}/{Y}.png",  # z8 numbers at z6
-    f"/api/radar/base/{NZ}/56/25.png",                                   # base tiles: radar-only, z8
-    f"{RAIN}/7/111/50.png", f"/api/radar/base/7/111/50.png",              # z7: neither zoom
-    f"{RAIN}/5/27/12.png", f"/api/radar/base/5/27/12.png",
-])
-def test_only_the_configured_zooms_are_served(client, upstream, path):
-    assert get(client, path).status_code == 404
-    assert upstream["calls"] == []
-
-
-def test_rain_tile_is_proxied_with_a_long_cache(client, upstream):
-    r = get(client, f"{RAIN}/{Z}/{X}/{Y}.png")
-    assert r.status_code == 200 and r.content == PNG
-    assert r.headers["content-type"] == "image/png"
+def test_rain_view_is_one_image_with_the_city_at_its_centre(client, upstream):
+    tx, ty, _, _ = city_tile(TOKYO)
+    upstream["answers"][radar.rain_tile_url("nowc", "none", B, B, Z, str(tx), str(ty))] = (200, RED)
+    r = get(client, f"{VIEW}/{LAYER}.png")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
     assert r.headers["cache-control"] == "public, max-age=86400"
-    assert r.headers["x-content-type-options"] == "nosniff"
-    assert upstream["calls"] == [
-        f"https://www.jma.go.jp/bosai/jmatile/data/nowc/20261122120500/none/20261122120500/surf/hrpns/{Z}/{X}/{Y}.png"]
+    im = image(r).convert("RGBA")
+    assert im.size == (1280, 832)
+    # the city's tile is the red one: it sits under the centre, at the baked-in opacity
+    assert im.getpixel((640, 416)) == (255, 0, 0, round(255 * radar.VIEW_RAIN_ALPHA))
+    assert im.getpixel((0, 0))[3] == 0 and im.getpixel((1279, 831))[3] == 0
+    # every tile under the view, asked once, all z8 nowcast
+    (_, _, cols, rows), _ = radar._view_grid(TOKYO["lat"], TOKYO["lon"], 1280, 832)
+    assert len(upstream["calls"]) == len(set(upstream["calls"])) == cols * rows
+    assert all(f"/surf/hrpns/{Z}/" in u for u in upstream["calls"])
 
 
-def test_rasrf_tile_url_uses_the_member_segment(client, upstream):
-    assert get(client, f"/api/radar/tile/rasrf/immed/20261122120000/20261122140000/{Z}/{X}/{Y}.png").status_code == 200
-    assert upstream["calls"] == [
-        f"https://www.jma.go.jp/bosai/jmatile/data/rasrf/20261122120000/immed/20261122140000/surf/rasrf/{Z}/{X}/{Y}.png"]
+def test_base_view_is_a_dark_jpeg(client, upstream):
+    r = get(client, f"{VIEW}/base.jpg")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+    im = image(r).convert("RGB")
+    assert im.size == (1280, 832)
+    # blank 淡色地図 paper, darkened the way the old CSS filter did (#0d0d0d)
+    assert all(abs(c - 13) <= 2 for c in im.getpixel((640, 416)))
+    assert all("cyberjapandata.gsi.go.jp/xyz/pale/8/" in u for u in upstream["calls"])
 
 
-def test_base_tile_is_proxied_with_a_week_of_cache(client, upstream):
-    r = get(client, f"/api/radar/base/{Z}/{X}/{Y}.png")
-    assert r.status_code == 200 and r.headers["cache-control"] == "public, max-age=604800"
-    assert upstream["calls"] == [f"https://cyberjapandata.gsi.go.jp/xyz/pale/{Z}/{X}/{Y}.png"]
-
-
-def test_second_request_is_served_from_cache(client, upstream):
-    for _ in range(3):
-        assert get(client, f"{RAIN}/{Z}/{X}/{Y}.png").status_code == 200
-    assert len(upstream["calls"]) == 1
-
-
-def test_upstream_404_is_no_rain_and_briefly_remembered(client, upstream, monkeypatch):
+def test_a_missing_tile_is_blank_not_an_error(client, upstream):
     """JMA publishes no 降水短時間予報 tile wholly outside its domain (far-offshore
-    sea): that 404 must read as "no rain", not as a failed frame on the tablet."""
-    url = radar.rain_tile_url("nowc", "none", "20261122120500", "20261122120500", Z, str(X), str(Y))
-    upstream["answers"][url] = (404, b"")
-    r = get(client, f"{RAIN}/{Z}/{X}/{Y}.png")
-    assert r.status_code == 200 and r.content.startswith(b"\x89PNG")
-    assert r.headers["cache-control"] == f"public, max-age={main.EMPTY_MAX_AGE}"
-    get(client, f"{RAIN}/{Z}/{X}/{Y}.png")
-    assert len(upstream["calls"]) == 1, "a 404 should be cached for a moment"
-    now = radar.time.monotonic()
-    monkeypatch.setattr(radar.time, "monotonic", lambda: now + radar.NEGATIVE_TTL + 1)
-    get(client, f"{RAIN}/{Z}/{X}/{Y}.png")
-    assert len(upstream["calls"]) == 2, "…and only for a moment: an incomplete run fills in"
+    sea): that 404 is "no rain here", not a failed frame. A missing base tile is blank map."""
+    upstream["answers"] = {u: (404, b"") for u in (
+        radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y)), radar.base_tile_url(Z, str(X), str(Y)))}
+    assert get(client, f"{VIEW}/{LAYER}.png").status_code == 200
+    assert get(client, f"{VIEW}/base.jpg").status_code == 200
 
 
 @pytest.mark.parametrize("answer", [httpx.ConnectError("down"), ValueError("tile larger than MAX_BODY"),
-                                    (500, b""), (403, b""), (200, b"<html>maintenance</html>")])
-def test_upstream_failure_is_a_502_and_not_cached(client, upstream, answer, monkeypatch):
+                                    (500, b""), (403, b""), (200, b"<html>maintenance</html>"),
+                                    (200, radar.PNG_MAGIC + b"garbage")])
+def test_a_tile_that_fails_fails_the_image_and_nothing_is_kept(client, upstream, answer, monkeypatch):
     monkeypatch.setattr(radar, "HOST_COOLDOWN", 0)
-    upstream["default"] = answer
-    r = get(client, f"{RAIN}/{Z}/{X}/{Y}.png")
+    upstream["answers"][radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y))] = answer
+    r = get(client, f"{VIEW}/{LAYER}.png")
     assert r.status_code == 502 and r.headers["cache-control"] == "no-cache"
-    get(client, f"{RAIN}/{Z}/{X}/{Y}.png")
-    assert len(upstream["calls"]) == 2
-    assert not radar.cache.entries
+    assert not radar.images.entries
+    n = len(upstream["calls"])
+    upstream["answers"].clear()
+    assert get(client, f"{VIEW}/{LAYER}.png").status_code == 200, "the next ask tries again"
+    assert len(upstream["calls"]) > n
 
 
-def test_failures_are_logged_on_the_transition_only(client, upstream, caplog, monkeypatch):
+def test_an_image_is_made_once(client, upstream, monkeypatch):
+    made = []
+    real = radar._make_view_rain
+    monkeypatch.setattr(radar, "_make_view_rain", lambda *a: made.append(1) or real(*a))
+
+    async def go():
+        async with client() as c:
+            return await asyncio.gather(*(c.get(f"{VIEW}/{LAYER}.png") for _ in range(5)))
+    assert {r.status_code for r in asyncio.run(go())} == {200}
+    assert get(client, f"{VIEW}/{LAYER}.png").status_code == 200
+    assert made == [1], "concurrent and later asks share one image"
+    (_, _, cols, rows), _ = radar._view_grid(TOKYO["lat"], TOKYO["lon"], 1280, 832)
+    assert len(upstream["calls"]) == cols * rows
+
+
+@pytest.mark.parametrize("path", [
+    f"/api/radar/view/nope/1280x832/{LAYER}.png", f"/api/radar/view/..%2Fx/1280x832/base.jpg",
+    f"/api/radar/view/tokyo/1280x830/{LAYER}.png", f"/api/radar/view/tokyo/2112x832/base.jpg",   # size
+    f"/api/radar/view/tokyo/0x0/base.jpg", f"/api/radar/view/tokyo/1280/base.jpg",
+    f"/api/radar/view/tokyo/1280x832/base.png", f"/api/radar/view/tokyo/1280x832/{LAYER}.jpg",
+    f"{VIEW}/foo/none/{B}/{B}.png", f"{VIEW}/nowc/immed/{B}/{B}.png", f"{VIEW}/rasrf/xx/{B}/{B}.png",
+    f"{VIEW}/nowc/none/{B[:-1]}/{B}.png", f"{VIEW}/nowc/none/{B}/{B}0.png",
+    f"/api/radar/outlook/xx/{B}/{B}.png", f"/api/radar/outlook/immed/{B}/{B[:-1]}.png",
+    f"/api/radar/outlook/immed/{B}/{B}.jpg",
+    "/api/radar/tile/nowc/none/20261122120500/20261122120500/8/227/100.png",   # the old tile routes are gone
+    "/api/radar/base/8/227/100.png",
+])
+def test_invalid_image_requests_404_without_touching_upstream(client, upstream, path):
+    assert get(client, path).status_code == 404
+    assert upstream["calls"] == []
+
+
+def test_view_sizes():
+    assert radar.view_size("1280x832") == (1280, 832)
+    assert radar.view_size("64x2048") == (64, 2048)
+    for bad in ("1280x800", "2112x64", "0x64", "64x", "x64", "1280X832", "", None, "１２８０x832"):
+        assert radar.view_size(bad) is None, bad
+
+
+def test_outlook_is_reprojected_onto_the_maps_lon_lat_grid(client, upstream):
+    """A rain spot at Tokyo on JMA's Web-Mercator z6 tile lands at Tokyo's lon/lat
+    in the image, and the image covers QUAKE_BOX on a plain lon/lat grid."""
+    run_ = ("immed", "20261122120000", "20261122130000")
+    tx, ty, px, py = city_tile(TOKYO, 6)
+    spot = png((0, 0, 255, 255), block=(px - 2, py - 2, px + 3, py + 3))
+    upstream["answers"][radar.rain_tile_url("rasrf", *run_, NZ, str(tx), str(ty))] = (200, spot)
+    r = get(client, "/api/radar/outlook/{}/{}/{}.png".format(*run_))
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    im = image(r).convert("RGBA")
+    w_, s_, e_, n_ = radar.QUAKE_BOX
+    k = radar.QUAKE_PX_PER_DEG
+    assert im.size == (round((e_ - w_) * k), round((n_ - s_) * k))
+    x, y = round((TOKYO["lon"] - w_) * k), round((n_ - TOKYO["lat"]) * k)
+    assert im.getpixel((x, y)) == (0, 0, 255, round(255 * radar.QUAKE_RAIN_ALPHA))
+    assert im.getpixel((x + 12, y))[3] == 0 and im.getpixel((x, y + 12))[3] == 0
+    assert all("/surf/rasrf/6/" in u for u in upstream["calls"])
+
+
+def test_failures_are_logged_on_the_transition_only(upstream, caplog, monkeypatch):
     monkeypatch.setattr(radar, "HOST_COOLDOWN", 0)
-    upstream["default"] = httpx.ConnectError("down")
+    upstream["answers"] = {}
+    tile = lambda y: radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(y))   # noqa: E731
     with caplog.at_level("WARNING", logger="hiyori.radar"):
         for y in (100, 101, 102):
-            get(client, f"{RAIN}/{Z}/{X}/{y}.png")
-        upstream["default"] = (200, PNG)
-        get(client, f"{RAIN}/{Z}/{X}/103.png")
+            upstream["answers"][tile(y)] = httpx.ConnectError("down")
+            assert run(radar.get_tile(tile(y)))[0] == 502
+        assert run(radar.get_tile(tile(103)))[0] == 200
     msgs = [r.getMessage() for r in caplog.records if r.name == "hiyori.radar"]
     assert len(msgs) == 2 and "failed" in msgs[0] and "recovered" in msgs[1]
+
+
+def test_a_per_tile_answer_does_not_cool_the_host_down(upstream):
+    bad = radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y))
+    upstream["answers"][bad] = (500, b"")
+    assert run(radar.get_tile(bad))[0] == 502
+    assert run(radar.get_tile(radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y + 1))))[0] == 200
+    assert not radar._down_until
+
+
+def test_a_404_tile_is_briefly_remembered(upstream, monkeypatch):
+    url = radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y))
+    upstream["answers"][url] = (404, b"")
+    assert run(radar.get_tile(url)) == (404, b"")
+    run(radar.get_tile(url))
+    assert len(upstream["calls"]) == 1, "a 404 should be cached for a moment"
+    now = radar.time.monotonic()
+    monkeypatch.setattr(radar.time, "monotonic", lambda: now + radar.NEGATIVE_TTL + 1)
+    run(radar.get_tile(url))
+    assert len(upstream["calls"]) == 2, "…and only for a moment: an incomplete run fills in"
 
 
 # --------------------------------------------------------------------------
@@ -639,14 +742,6 @@ def test_an_unreachable_host_fails_fast_for_a_while(monkeypatch):
     assert calls[-1] == other, "the host is tried again after the cooldown"
 
 
-def test_a_per_tile_answer_does_not_cool_the_host_down(client, upstream):
-    url = radar.rain_tile_url("nowc", "none", "20261122120500", "20261122120500", Z, str(X), str(Y))
-    upstream["answers"][url] = (500, b"")
-    assert get(client, f"{RAIN}/{Z}/{X}/{Y}.png").status_code == 502
-    assert get(client, f"{RAIN}/{Z}/{X}/{Y + 1}.png").status_code == 200
-    assert not radar._down_until
-
-
 def mock_client(monkeypatch, handler):
     monkeypatch.setattr(radar, "_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
@@ -701,34 +796,29 @@ def test_cache_charges_overhead_so_tiny_tiles_are_bounded_too():
     assert len(c.entries) == 10
 
 
-def test_default_cache_budget():
+def test_default_cache_budgets():
     assert radar.cache.max_bytes == 32 * 1024 * 1024
+    assert radar.images.max_bytes == 48 * 1024 * 1024
 
 
 # --------------------------------------------------------------------------
 # Live contract (deselected by default: `pytest -m live`)
 # --------------------------------------------------------------------------
 @pytest.mark.live
-def test_live_frames_and_tiles():
+def test_live_frames_and_images():
     async def go():
         try:
             data = await radar.fetch_frames()
             frames = data["frames"]
             assert frames[data["now"]]["kind"] == "obs" and frames[-1]["kind"] == "fcst"
-            assert any("/rasrf/" in f["tile"] for f in frames), "no 降水短時間予報 run was usable"
+            assert any(f["layer"].startswith("rasrf/") for f in frames), "no 降水短時間予報 run was usable"
             assert any(f["coarse"] for f in data["quake"]) and not data["quake"][0]["coarse"], data["quake"]
+            lat, lon = TOKYO["lat"], TOKYO["lon"]
             for f in (frames[0], frames[data["now"] + 1], frames[-1]):
-                product, member, base, valid = f["tile"].split("/")[4:8]
-                status, body = await radar.get_tile(radar.rain_tile_url(product, member, base, valid, Z, str(X), str(Y)))
-                assert status == 200, f["tile"]
-            assert (await radar.get_tile(radar.base_tile_url(Z, str(X), str(Y))))[0] == 200
+                assert (await radar.view_rain(lat, lon, 1280, 832, *f["layer"].split("/")))[0] == 200, f["layer"]
+            assert (await radar.view_base(lat, lon, 1280, 832))[0] == 200
+            for f in (data["quake"][0], data["quake"][-1]):
+                assert (await radar.quake_rain(*f["image"][:-4].split("/")[4:7]))[0] == 200, f["image"]
         finally:
             await radar.aclose()
     run(go())
-
-
-def test_a_missing_base_tile_is_still_a_404(client, upstream):
-    """Only rain tiles turn an upstream 404 into "empty": a base map must exist."""
-    url = radar.base_tile_url(Z, str(X), str(Y))
-    upstream["answers"][url] = (404, b"")
-    assert get(client, f"/api/radar/base/{Z}/{X}/{Y}.png").status_code == 404

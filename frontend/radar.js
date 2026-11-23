@@ -2,16 +2,19 @@
 
 // 雨雲レーダー (tap the weather panel): a full-screen loop of the past hour of observed rain into the
 // forecast (JMA ナウキャスト, then 降水短時間予報) over a dark base map, centred on
-// this tablet's city. The backend picks the frames (/api/radar/frames) and proxies
-// every tile, so the page stays same-origin under the CSP. Sits BELOW the
+// this tablet's city. The backend picks the frames (/api/radar/frames) and stitches
+// the tiles into one image per frame, so the page stays same-origin under the CSP
+// and the tablet decodes a dozen pictures, not a few hundred tiles. Sits BELOW the
 // earthquake overlay (style.css): a quake always covers it.
 
 const radarOverlay = document.getElementById("radar-overlay");
 const RADAR_FRAME_MS = 700;            // per frame
 const RADAR_HOLD_MS = 2000;            // the last frame stays this long before the loop restarts
 const RADAR_IDLE_MS = 5 * 60 * 1000;   // a wall tablet must find its own way back to the dashboard
-const RADAR_TILE = 256;                // Web-Mercator XYZ tile size, px
-const RADAR_RETRY_MS = 3000;           // one delayed retry for a tile that failed to load
+const RADAR_VIEW_STEP = 64;            // image sizes the backend makes: multiples of this…
+const RADAR_VIEW_MAX = 2048;           // …up to this, either side (radar.VIEW_STEP / VIEW_MAX)
+const RADAR_RETRY_MS = 3000;           // one delayed retry for an image that failed to load
+const RADAR_LAYER = /^(nowc|rasrf)\/(none|immed)\/\d{14}\/\d{14}$/;   // a frame's `layer`
 const RADAR_STALE_MS = 20 * 60 * 1000; // newest observation older than this → the list stopped updating upstream
 let radarData = null;                  // validated /api/radar/frames response while open
 let radarLayers = [];                  // one rain layer per frame, same order as radarData.frames
@@ -27,74 +30,55 @@ function radarClock(iso) {
   return isNaN(d.getTime()) ? String(iso || "").slice(11, 16) : radarTimeFmt.format(d);
 }
 
-// Fractional Web-Mercator pixel position of lat/lon at zoom z.
-function radarWorldPx(lat, lon, z) {
-  const size = RADAR_TILE * Math.pow(2, z);
-  const s = Math.sin(Math.max(-85.05, Math.min(85.05, lat)) * Math.PI / 180);
-  return { x: (lon + 180) / 360 * size, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * size };
-}
-
-// One base layer, then one (hidden) rain layer per frame — all requested now, so
-// the loop never waits on the network mid-play — plus the city marker: the tiles
-// around the city at RADAR_ZOOM, city at the viewport centre, every viewport pixel
-// covered.
+// The backend stitches the tiles: one dark base image and one rain image per frame,
+// each the viewport's size rounded up to RADAR_VIEW_STEP with the city at its centre.
+// All requested now, so the loop never waits on the network mid-play; centring the
+// images on the viewport puts the city at its centre.
 function buildRadar() {
   const map = document.getElementById("radar-map");
   map.textContent = "";
   radarLayers = [];
   const W = window.innerWidth, H = window.innerHeight;
   radarBuiltFor = W + "x" + H;
-  const z = radarData.zoom, n = Math.pow(2, z);
-  const c = radarWorldPx(radarData.lat, radarData.lon, z);
-  const left = c.x - W / 2, top = c.y - H / 2;            // world px of the viewport's top-left corner
-  const x0 = Math.floor(left / RADAR_TILE), y0 = Math.floor(top / RADAR_TILE);
-  const cols = Math.ceil((left + W) / RADAR_TILE) - x0;     // only tiles that intersect the viewport
-  const rows = Math.ceil((top + H) / RADAR_TILE) - y0;
-  const ox = Math.round(x0 * RADAR_TILE - left), oy = Math.round(y0 * RADAR_TILE - top);
-  const layer = (cls, url) => {
-    const el = document.createElement("div");
-    el.className = "radar-layer " + cls;
-    el.style.left = ox + "px";
-    el.style.top = oy + "px";
-    for (let j = 0; j < rows; j++) {
-      if (y0 + j < 0 || y0 + j >= n) continue;            // beyond the poles: no such tile
-      for (let i = 0; i < cols; i++) {
-        const img = document.createElement("img");
-        img.alt = "";
-        // A tile that failed (502 from the proxy, or 404: not published yet) stays blank,
-        // not a broken-image icon — but marked, so a rain frame with holes never passes
-        // for a dry sky. A 502 is never cached, so one delayed retry can still fill it.
-        img.onerror = () => {
-          img.style.visibility = "hidden";
-          img.dataset.failed = "1";
-          if (radarLayers[radarIdx] === el) showRadarFrame(radarIdx);   // failed while on screen
-          if (img.dataset.retried) return;
-          img.dataset.retried = "1";
-          setTimeout(() => {
-            if (img.isConnected) img.src = img.src;      // closed / rebuilt meanwhile: drop it
-          }, RADAR_RETRY_MS);
-        };
-        img.onload = () => {
-          if (!img.dataset.failed) return;
-          img.style.visibility = "";
-          delete img.dataset.failed;
-          if (radarLayers[radarIdx] === el) showRadarFrame(radarIdx);
-        };
-        img.style.left = i * RADAR_TILE + "px";
-        img.style.top = j * RADAR_TILE + "px";
-        img.src = url(x0 + i, y0 + j);
-        el.appendChild(img);
-      }
-    }
-    map.appendChild(el);
-    return el;
+  const fit = (v) => Math.min(RADAR_VIEW_MAX, Math.max(RADAR_VIEW_STEP, Math.ceil(v / RADAR_VIEW_STEP) * RADAR_VIEW_STEP));
+  const w = fit(W), h = fit(H);
+  const view = `/api/radar/view/${encodeURIComponent(radarData.city)}/${w}x${h}/`;
+  const layer = (cls, src) => {
+    const img = document.createElement("img");
+    img.className = "radar-layer " + cls;
+    img.alt = "";
+    img.width = w; img.height = h;
+    img.style.left = Math.round((W - w) / 2) + "px";
+    img.style.top = Math.round((H - h) / 2) + "px";
+    // A failed image (502: a tile it needs could not be fetched) stays blank, not a
+    // broken-image icon — but marked, so a rain frame with holes never passes for a
+    // dry sky. A 502 is never cached, so one delayed retry can still fill it.
+    img.onerror = () => {
+      img.style.visibility = "hidden";
+      img.dataset.failed = "1";
+      if (radarLayers[radarIdx] === img) showRadarFrame(radarIdx);   // failed while on screen
+      if (img.dataset.retried) return;
+      img.dataset.retried = "1";
+      setTimeout(() => {
+        if (img.isConnected) img.src = img.src;      // closed / rebuilt meanwhile: drop it
+      }, RADAR_RETRY_MS);
+    };
+    img.onload = () => {
+      if (!img.dataset.failed) return;
+      img.style.visibility = "";
+      delete img.dataset.failed;
+      if (radarLayers[radarIdx] === img) showRadarFrame(radarIdx);
+    };
+    img.src = src;
+    map.appendChild(img);
+    return img;
   };
-  layer("radar-base", (x, y) => `/api/radar/base/${z}/${x}/${y}.png`);
-  radarData.frames.forEach((f) => radarLayers.push(layer("radar-rain", (x, y) => `${f.tile}/${z}/${x}/${y}.png`)));
+  layer("radar-base", view + "base.jpg");
+  radarData.frames.forEach((f) => radarLayers.push(layer("radar-rain", view + f.layer + ".png")));
   const marker = document.createElement("div");
   marker.className = "radar-marker";
-  marker.style.left = (c.x - left) + "px";
-  marker.style.top = (c.y - top) + "px";
+  marker.style.left = W / 2 + "px";
+  marker.style.top = H / 2 + "px";
   map.appendChild(marker);
 }
 
@@ -105,7 +89,7 @@ function showRadarFrame(i) {
   const f = radarData.frames[i], last = radarLayers.length - 1;
   document.getElementById("radar-time").textContent = radarClock(f.time);
   const kind = document.getElementById("radar-kind");
-  const missing = !!radarLayers[i].querySelector("img[data-failed]");
+  const missing = !!radarLayers[i].dataset.failed;
   kind.textContent = missing ? t("noDataError") : t(f.kind === "obs" ? "radarObs" : "radarFcst");
   kind.classList.toggle("fcst", !missing && f.kind !== "obs");
   kind.classList.toggle("err", missing);
@@ -161,14 +145,14 @@ async function openRadar() {
   radarIdleTimer = setTimeout(closeRadar, RADAR_IDLE_MS);
   const d = await getJson("/api/radar/frames?city=" + encodeURIComponent(cityId || ""), null);
   if (seq !== radarSeq) return;                    // closed (or reopened) while the request was out
-  // only our own tile proxy ever becomes an <img src>
+  // only a well-formed layer of our own image route ever becomes an <img src>
   const frames = d && Array.isArray(d.frames)
-    ? d.frames.filter((f) => f && typeof f.tile === "string" && f.tile.startsWith("/api/radar/tile/")) : [];
-  if (!frames.length || !Number.isInteger(d.zoom) || !Number.isFinite(d.lat) || !Number.isFinite(d.lon)) {
+    ? d.frames.filter((f) => f && typeof f.layer === "string" && RADAR_LAYER.test(f.layer)) : [];
+  if (!frames.length || typeof d.city !== "string" || !d.city) {
     setRadarStatus("noDataError");
     return;
   }
-  radarData = { zoom: d.zoom, lat: d.lat, lon: d.lon, frames };
+  radarData = { city: d.city, frames };
   buildRadar();
   const last = frames.length - 1, now = Math.min(Math.max(Number(d.now) || 0, 0), last);
   document.getElementById("radar-now").style.left = (last ? now / last * 100 : 100) + "%";

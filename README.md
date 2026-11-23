@@ -23,8 +23,9 @@
   - 节日：holidays-jp(底部独立"节日"栏,"N 天后 <假日名·红>",天数在前、窄屏只截假日名,天数客户端实时算)
   - 雨云雷达：気象庁 高解像度降水ナウキャスト(过去 1 小时实况 + 未来 1 小时预测,30 分钟一帧)接 降水短時間予報(之后逐小时,到 6 小时),
     底图为地理院タイル 淡色地図(反色成暗色)。点天气面板任意位置打开全屏动画,以本机所选城市为中心循环播放,5 分钟后自动关闭回到面板;
-    瓦片全部经后端代理并缓存(前端 CSP 只允许同源),只接受日本范围内的瓦片
-  - 地震画面叠雨:地震画面(自动占屏和 🗾 浏览都算)打开时,主图和冲绳小图上循环播放未来 12 小时的 降水短時間予報(每小时一帧,气象厅原色,半透明,压在震度色块之上、震源标记之下);画面下方居中(竖屏在上方)的小标签显示「雨 +3h 02:20」这样的预报时刻;拿不到雨量数据时地震画面照常显示
+    瓦片由后端取回并拼成整张图(Pillow,在工作线程里做):底图一张(后端反色成暗色的 JPEG)+每帧一张雨量图(透明度已烘焙进 PNG),尺寸=平板视口向上取整到 64 px;
+    平板每帧只解码一张图,不再铺几百个瓦片、也不再用 CSS 滤镜/半透明(前端 CSP 只允许同源),只取日本范围内的瓦片
+  - 地震画面叠雨:手动点 🗾 浏览地震时(系统自动弹出的预警/地震情报画面不叠),主图和冲绳小图上循环播放未来 12 小时的 降水短時間予報(每小时一帧,后端把 z6 瓦片重投影成与地图同为经纬度网格的整张图,气象厅原色,半透明,压在震度色块之上、震源标记之下);画面下方居中(竖屏在上方)的小标签显示「雨 +3h 02:20」这样的预报时刻;拿不到雨量数据时地震画面照常显示
 
 界面默认日语，点左上角地区名打开设置，可切换 城市 / AI ソース / 语言(日本語・中文・English) / **地震全屏最小震度**(3+/4+/5弱+) / **夜间减光**(23〜6 时把面板调暗,地震占屏不受影响) / 全屏开关（均每台设备各自记忆）。低于阈值的小地震不抢屏，只进 🗾 列表——**但带津波警報/大津波警報的地震不看阈值,一律占屏**。设置面板 60 秒无操作自动关闭,点空白处也能关,且永远压不住地震占屏。
 
@@ -169,9 +170,9 @@ chrome.exe --kiosk --app=http://<linux机器IP>:12345 --user-data-dir=C:\hiyori-
 | `GET /api/earthquake/current` | 当前占屏中的地震事件(否则 `{}`) |
 | `GET /api/earthquake/recent` | 最近 N 次地震(新→旧,供 🗾 浏览) |
 | `GET /api/earthquake/latest` | 最新一次地震 |
-| `GET /api/radar/frames?city=` | 雨云雷达帧列表 `{zoom,lat,lon,now,frames:[{time,kind,tile}]}`:旧→新,`time` 为 JST,`kind` 为 `obs`(实况)/`fcst`(预测),`now`=最新实况帧下标;`tile` 后接 `/{z}/{x}/{y}.png`。帧列表全国共用一份,缓存约 60 秒 |
-| `GET /api/radar/quake` | 地震画面叠加用的逐小时雨量预报 `{zoom,frames:[{time,tile,coarse}]}`:旧→新,下一小时到 `RADAR_QUAKE_HOURS`,`coarse`=+7 小时起的 5 km 数值预报;`tile` 后接 `/{zoom}/{x}/{y}.png`。与 `/api/radar/frames` 共用缓存,失败或数据过旧时 `frames: []` |
-| `GET /api/radar/tile/{product}/{member}/{basetime}/{validtime}/{z}/{x}/{y}.png` · `GET /api/radar/base/{z}/{x}/{y}.png` | 气象厅雨量瓦片 / 地理院底图瓦片代理:雨量瓦片只接受 `RADAR_ZOOM` / `RADAR_QUAKE_ZOOM`、底图只接受 `RADAR_ZOOM`,且须落在日本范围内,其余直接 404、不访问上游;内存 LRU 按总字节封顶(32 MB),同一瓦片并发请求只回源一次;上游 404→404,失败/超时→502 |
+| `GET /api/radar/frames?city=` | 雨云雷达帧列表 `{city,now,frames:[{time,kind,layer}]}`:旧→新,`time` 为 JST,`kind` 为 `obs`(实况)/`fcst`(预测),`now`=最新实况帧下标。帧列表全国共用一份,缓存约 60 秒 |
+| `GET /api/radar/quake` | 地震画面叠加用的逐小时雨量预报 `{box,frames:[{time,image,coarse}]}`:旧→新,下一小时到 `RADAR_QUAKE_HOURS`,`coarse`=+7 小时起的 5 km 数值预报;每张 `image` 覆盖 `box`=[西经度,南纬度,东经度,北纬度] 的经纬度网格。与 `/api/radar/frames` 共用缓存,失败或数据过旧时 `frames: []` |
+| `GET /api/radar/view/{city}/{W}x{H}/base.jpg` · `GET /api/radar/view/{city}/{W}x{H}/{layer}.png` · `GET /api/radar/outlook/{member}/{basetime}/{validtime}.png` | 拼好的整图:城市雷达的暗色底图 / 某帧雨量(城市居中,`W`、`H` 为 64 的倍数、≤2048),地震画面某小时雨量。未知城市/尺寸/图层直接 404、不访问上游;只取日本范围内的瓦片(瓦片 LRU 32 MB、整图 LRU 48 MB,按总字节封顶,同一瓦片/整图并发只做一次);上游 404 的雨量瓦片按「无雨」处理,任一瓦片失败/超时→502 且不缓存 |
 | `GET /api/demo/quake` · `GET /api/demo/eew` | 注入样例事件预览地震屏(仅 `ENABLE_DEMO=True` 时挂载) |
 
 所有数据接口在上游抓取失败时保留上一份好数据(`last-good`),永不返回空白栏。
@@ -250,7 +251,7 @@ hiyori/
 │   ├── holiday.py          日本祝日倒计时 (holidays-jp)
 │   ├── earthquake.py       P2P地震情報 WebSocket 客户端 + Wolfx 予報解析
 │   ├── earthquake_jma.py   気象庁 XML 备用地震源（P2P 挂掉时接管）
-│   ├── radar.py            雨云雷达：帧列表（JMA）+ 瓦片代理与缓存
+│   ├── radar.py            雨云雷达：帧列表（JMA）+ 瓦片取回、缓存与拼图（Pillow）
 │   ├── requirements.txt
 │   └── run.sh
 ├── frontend/               零依赖零构建；classic script，加载顺序即契约

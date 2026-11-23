@@ -382,9 +382,9 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   width: var(--eq-w);            /* same width as the recent-quakes list */
   max-height: 82%;
   display: flex; flex-direction: column;
-  background: rgba(26, 26, 26, 0.85);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* near-opaque, no backdrop blur: it sits over a looping rain layer and a pulsing
+     epicentre, and a blur would be re-read under it every frame */
+  background: rgba(26, 26, 26, 0.94);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
@@ -425,9 +425,9 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   height: clamp(40px, 5.5vmin, 66px);
   border-radius: 50%;
   border: 1px solid var(--border);
-  background: rgba(26, 26, 26, 0.85);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* near-opaque, no backdrop blur: it sits over a looping rain layer and a pulsing
+     epicentre, and a blur would be re-read under it every frame */
+  background: rgba(26, 26, 26, 0.94);
   color: #fff;
   font-size: var(--fs-md);
   line-height: 1;
@@ -518,7 +518,7 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 .japan-svg .pref.i6w { fill: var(--i6w); } .japan-svg .pref.i6s { fill: var(--i6s); }
 .japan-svg .pref.i7 { fill: var(--i7); }
 /* rain outlook (JMA colours) between the fills and the epicentre */
-.japan-svg .rain { opacity: 0.5; pointer-events: none; }
+.japan-svg .rain { pointer-events: none; }   /* opacity baked into the image by the backend */
 /* prefecture borders redrawn over the rain (JMA's drizzle colour is near-white) */
 .japan-svg .rain-outline path { fill: none; stroke: #101010; stroke-width: 0.04; pointer-events: none; }
 /* bottom centre, between the Okinawa inset and the 地震情報 panel (portrait: top, below) */
@@ -546,16 +546,13 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   overflow: hidden;
   animation: quake-in 0.2s ease-out;
 }
-/* tiles are scenery: no long-press "save image" menu, no drag ghost */
+/* the images are scenery: no long-press "save image" menu, no drag ghost */
 .radar-map { position: absolute; top: 0; left: 0; width: 100%; height: 100%; overflow: hidden; pointer-events: none; }
-.radar-layer { position: absolute; }
-/* 257 px on a 256 px pitch: a 1-px overlap, so a fractional device-pixel ratio
-   can't anti-alias a dark seam between neighbouring tiles */
-.radar-layer img { position: absolute; width: 257px; height: 257px; max-width: none; }
-/* 淡色地図 turned dark: one filter on the layer, not one per tile */
-.radar-base { filter: invert(1) hue-rotate(180deg) brightness(0.75) contrast(0.9); }
+/* one stitched image per layer (the backend darkens the base map and bakes the
+   rain's opacity in: no CSS filter or opacity to composite on the tablet) */
+.radar-layer { position: absolute; max-width: none; }
 /* every frame stays laid out (decoded, ready); only the current one is shown */
-.radar-rain { opacity: 0.85; visibility: hidden; }
+.radar-rain { visibility: hidden; }
 .radar-rain.on { visibility: visible; }
 .radar-marker {
   position: absolute;   /* left/top: the city, set by radar.js */
@@ -572,9 +569,9 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   min-width: clamp(170px, 24vmin, 320px);
   padding: clamp(8px, 1.4vmin, 18px) clamp(12px, 1.8vmin, 24px);
   display: flex; flex-direction: column; gap: clamp(4px, 0.8vmin, 10px);
-  background: rgba(26, 26, 26, 0.85);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  /* near-opaque, no backdrop blur: it sits over a looping rain layer and a pulsing
+     epicentre, and a blur would be re-read under it every frame */
+  background: rgba(26, 26, 26, 0.94);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);

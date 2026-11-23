@@ -7,21 +7,29 @@ Frames come from three of 気象庁's tile indexes (free, no key):
 and the base map is 国土地理院's 淡色地図. Every timestamp in those indexes is UTC
 "YYYYMMDDhhmmss"; the frames go out in JST.
 
-The tablets never fetch a tile from JMA or GSI themselves (the page's CSP is
-'self' only), so every tile goes through get_tile(): validated against a fixed
-zoom (the city view's or the earthquake overlay's) and a Japan bounding box before any upstream request, coalesced while in
-flight, and kept in one LRU bounded by total bytes. Rain tiles are keyed by their
-base/valid times and never change, so they cache like static files.
+The tablets never see a tile: the backend fetches them (get_tile: validated against
+a fixed zoom and a Japan bounding box before any upstream request, coalesced while
+in flight, kept in one LRU bounded by total bytes) and stitches them into ONE image
+per frame (Pillow, in a worker thread), so a wall tablet decodes and composites one
+picture where it used to lay out a few hundred tiles:
+  * city view — a viewport-sized dark base map (JPEG, the inversion done here, not
+    as a CSS filter) and a viewport-sized rain overlay per frame (PNG, opacity baked in);
+  * earthquake map — one rain overlay per hour, reprojected from Web-Mercator to the
+    map's plain lon/lat grid over QUAKE_BOX (PNG, opacity baked in).
+Rain tiles are keyed by their base/valid times and never change, so the tiles and
+the images made from them cache like static files.
 """
 import asyncio
 import collections
 import datetime
+import io
 import logging
 import math
 import re
 import time
 
 import httpx
+from PIL import Image, ImageOps
 
 import config
 
@@ -52,8 +60,7 @@ MAX_BODY = 2 * 1024 * 1024        # a real tile is ≤ ~150 KB; anything bigger 
 CACHE_BYTES = 32 * 1024 * 1024    # all tiles, base + rain, together
 ENTRY_OVERHEAD = 256     # bytes charged per entry on top of the body (key, tuple, dict slot)
 NEGATIVE_TTL = 60        # s an upstream 404 is remembered (an incomplete run fills in later)
-RAIN_MAX_AGE = 86400     # browser cache for rain tiles: time-keyed, never change
-BASE_MAX_AGE = 604800    # browser cache for base-map tiles
+IMAGE_MAX_AGE = 86400    # browser cache for a stitched image: keyed by city/size/run times, never changes
 RASRF_RUN_HOURS = 6      # a complete 10-minute 降水短時間予報 run reaches +6 h
 QUAKE_MIN_GAP = datetime.timedelta(minutes=30)   # quake-map outlook: an hourly run's frame this close after the last 10-minute one is skipped
 
@@ -103,8 +110,8 @@ def _parse(stamp):
         return None
 
 
-def _frame(t, kind, tile):
-    return {"time": t.astimezone(JST).isoformat(), "kind": kind, "tile": tile}
+def _frame(t, kind, layer):
+    return {"time": t.astimezone(JST).isoformat(), "kind": kind, "layer": layer}
 
 
 def build_frames(n1, n2, rasrf):
@@ -128,7 +135,7 @@ def build_frames(n1, n2, rasrf):
         raise ValueError("no observed nowcast frames")
     newest = max(obs)
     past = datetime.timedelta(minutes=config.RADAR_PAST_MIN)
-    frames = [_frame(t, "obs", f"/api/radar/tile/nowc/none/{b}/{b}")
+    frames = [_frame(t, "obs", f"nowc/none/{b}/{b}")
               for t, b in sorted(obs.items())
               if newest - t <= past and (newest - t) % step == zero]
     now = len(frames) - 1
@@ -144,7 +151,7 @@ def build_frames(n1, n2, rasrf):
         if zero < ahead <= datetime.timedelta(minutes=60) and ahead % step == zero:
             if t not in fcst or b > _parse(fcst[t][0]):     # newest run wins a tie
                 fcst[t] = (e["basetime"], e["validtime"])
-    frames += [_frame(t, "fcst", f"/api/radar/tile/nowc/none/{b}/{v}")
+    frames += [_frame(t, "fcst", f"nowc/none/{b}/{v}")
                for t, (b, v) in sorted(fcst.items())]
     last = max(fcst) if fcst else newest
 
@@ -152,7 +159,7 @@ def build_frames(n1, n2, rasrf):
     if run:
         member, base, valids = run
         horizon = newest + datetime.timedelta(hours=config.RADAR_HOURS)
-        frames += [_frame(t, "fcst", f"/api/radar/tile/rasrf/{member}/{base}/{v}")
+        frames += [_frame(t, "fcst", f"rasrf/{member}/{base}/{v}")
                    for t, v in sorted(valids.items()) if last < t <= horizon]
     return {"now": now, "frames": frames}
 
@@ -197,7 +204,7 @@ def _newest_run(runs, member, reach):
 
 
 def build_quake_frames(rasrf, now):
-    """The hourly rain outlook laid over the earthquake map: [{time, tile, coarse}],
+    """The hourly rain outlook laid over the earthquake map: [{time, image, coarse}],
     oldest → newest, from just after `now` to +RADAR_QUAKE_HOURS.
 
     +1..+6 h come from the newest complete 10-minute run ("immed"). Beyond that
@@ -215,7 +222,7 @@ def build_quake_frames(rasrf, now):
         for t, v in sorted(valids.items()):
             if now < t <= horizon:
                 frames.append({"time": t.astimezone(JST).isoformat(), "coarse": False,
-                               "tile": f"/api/radar/tile/rasrf/immed/{base}/{v}"})
+                               "image": f"/api/radar/outlook/immed/{base}/{v}.png"})
                 last = t
     hourly = _newest_run(runs, "none", lambda _b: horizon)
     if hourly:
@@ -223,7 +230,7 @@ def build_quake_frames(rasrf, now):
         for t, v in sorted(valids.items()):
             if now < t <= horizon and (last is None or t - last >= QUAKE_MIN_GAP):
                 frames.append({"time": t.astimezone(JST).isoformat(), "coarse": True,
-                               "tile": f"/api/radar/tile/rasrf/none/{base}/{v}"})
+                               "image": f"/api/radar/outlook/none/{base}/{v}.png"})
                 last = t
     return frames
 
@@ -347,7 +354,7 @@ class TileCache:
 
 
 cache = TileCache(CACHE_BYTES)
-_inflight = {}        # url -> Task; concurrent misses for one tile share one fetch
+_inflight = {}        # url / image key -> Task; concurrent misses for one share one job
 _failing = False      # log upstream trouble on the transition only
 _down_until = {}      # upstream host -> monotonic time its cooldown ends
 
@@ -411,11 +418,240 @@ async def get_tile(url):
     hit = cache.get(url)
     if hit:
         return hit
-    task = _inflight.get(url)
+    return await _shared(url, lambda: _fetch_tile(url))
+
+
+async def _shared(key, job):
+    """Run job() once for every concurrent caller asking for `key`."""
+    task = _inflight.get(key)
     if task is None:
-        task = asyncio.ensure_future(_fetch_tile(url))
-        _inflight[url] = task
-        task.add_done_callback(lambda _t: _inflight.pop(url, None))
+        task = asyncio.ensure_future(job())
+        _inflight[key] = task
+        task.add_done_callback(lambda _t: _inflight.pop(key, None))
     # shield: a tablet that gives up (navigates away, closes the overlay) cancels
-    # its own wait, not the fetch the other waiters — and the cache — depend on.
+    # its own wait, not the job the other waiters — and the cache — depend on.
     return await asyncio.shield(task)
+
+
+# ---------------------------------------------------------------------------
+# Stitched images
+# ---------------------------------------------------------------------------
+VIEW_STEP = 64           # px; a city view's size is a multiple of this (tablets of one size share images)
+VIEW_MAX = 2048          # px, either side
+VIEW_RAIN_ALPHA = 0.85   # rain over the city's dark base map
+QUAKE_RAIN_ALPHA = 0.5   # rain over the 震度 colours
+# lon W, lat S, lon E, lat N: both earthquake maps (main islands, Okinawa inset)
+# lie inside; each clips the one image to its own frame.
+QUAKE_BOX = (122.0, 23.5, 149.5, 46.5)
+QUAKE_PX_PER_DEG = 36    # z6 rain is ~45 px/° at source and blocky anyway
+IMAGE_CACHE_BYTES = 48 * 1024 * 1024
+JPEG_QUALITY = 80
+# 地理院 淡色地図 turned dark, as the CSS filter `invert(1) hue-rotate(180deg)
+# brightness(0.75) contrast(0.9)` did: the hue rotation (CSS's matrix at 180°) puts
+# the inverted colours back on their own hue, so the sea stays blue-ish, only dark.
+_HUE180 = (-0.574, 1.430, 0.144, 0,
+           0.426, 0.430, 0.144, 0,
+           0.426, 1.430, -0.856, 0)
+_DIM = [round(min(255, max(0, v * 0.75 * 0.9 + 255 * 0.05))) for v in range(256)]   # brightness, then contrast
+
+images = TileCache(IMAGE_CACHE_BYTES)
+
+
+class ImageFailed(Exception):
+    """A tile the image needs could not be fetched (502): nothing is cached, ask again."""
+
+
+class BadTile(Exception):
+    """A fetched tile that does not decode (its grid position in .key)."""
+
+    def __init__(self, key):
+        super().__init__(key)
+        self.key = key
+
+
+def _merc_y(lat, n):
+    """Fractional Web-Mercator tile row of `lat` at n = 2**z tiles."""
+    r = math.radians(lat)
+    return (1.0 - math.asinh(math.tan(r)) / math.pi) / 2.0 * n
+
+
+def view_size(size):
+    """(w, h) from a "WxH" path part, or None: multiples of VIEW_STEP up to VIEW_MAX."""
+    m = re.fullmatch(r"([0-9]{2,4})x([0-9]{2,4})", size or "")
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    ok = all(VIEW_STEP <= v <= VIEW_MAX and v % VIEW_STEP == 0 for v in (w, h))
+    return (w, h) if ok else None
+
+
+def _view_grid(lat, lon, w, h):
+    """The city view at RADAR_ZOOM: ((x0, y0, cols, rows) tile grid, (left, top) crop
+    offset into it) for a w×h image with the city at its centre."""
+    size = 256 * (1 << config.RADAR_ZOOM)
+    cx = (lon + 180.0) / 360.0 * size
+    cy = _merc_y(lat, 1 << config.RADAR_ZOOM) * 256
+    left, top = math.floor(cx - w / 2), math.floor(cy - h / 2)
+    x0, y0 = left // 256, top // 256
+    cols, rows = (left + w - 1) // 256 - x0 + 1, (top + h - 1) // 256 - y0 + 1
+    return (x0, y0, cols, rows), (left - x0 * 256, top - y0 * 256)
+
+
+async def _tiles(urls):
+    """{(i, j): PNG bytes} for the grid's tiles that exist. A None url (outside the
+    served area) and an upstream 404 are simply absent; any 502 fails the image."""
+    keys = list(urls)
+    got = await asyncio.gather(*(get_tile(urls[k]) if urls[k] else _absent() for k in keys))
+    out = {}
+    for k, (status, body) in zip(keys, got):
+        if status == 200:
+            out[k] = body
+        elif status != 404:
+            raise ImageFailed()
+    return out
+
+
+async def _absent():
+    return 404, b""
+
+
+def _mosaic(tiles, cols, rows, mode, fill):
+    im = Image.new(mode, (cols * 256, rows * 256), fill)
+    for (i, j), body in tiles.items():
+        try:
+            t = Image.open(io.BytesIO(body)).convert(mode)
+        except Exception as e:                   # noqa: BLE001 - truncated / not really a PNG
+            raise BadTile((i, j)) from e
+        im.paste(t, (i * 256, j * 256))
+    return im
+
+
+def _fade(im, alpha):
+    """RGBA image with its alpha scaled by `alpha` (no CSS opacity on the tablet)."""
+    a = im.getchannel("A").point([round(v * alpha) for v in range(256)])
+    im.putalpha(a)
+    return im
+
+
+def _png(im):
+    buf = io.BytesIO()
+    im.save(buf, "PNG", compress_level=6)
+    return buf.getvalue()
+
+
+def _make_view_base(tiles, grid, crop, w, h):
+    (_, _, cols, rows), (left, top) = grid, crop
+    im = _mosaic(tiles, cols, rows, "RGB", (255, 255, 255))   # a missing tile: blank paper → dark
+    im = im.crop((left, top, left + w, top + h))
+    im = ImageOps.invert(im).convert("RGB", _HUE180).point(_DIM * 3)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=JPEG_QUALITY, optimize=True)
+    return buf.getvalue()
+
+
+def _make_view_rain(tiles, grid, crop, w, h):
+    (_, _, cols, rows), (left, top) = grid, crop
+    im = _mosaic(tiles, cols, rows, "RGBA", (0, 0, 0, 0))
+    return _png(_fade(im.crop((left, top, left + w, top + h)), VIEW_RAIN_ALPHA))
+
+
+def _make_quake_rain(tiles, x0, y0, cols, rows):
+    """The z6 mosaic resampled onto QUAKE_BOX's lon/lat grid: columns are linear in
+    longitude on both sides, so one resize does them; rows go through Mercator."""
+    z = config.RADAR_QUAKE_ZOOM
+    n = 1 << z
+    w_, s_, e_, n_ = QUAKE_BOX
+    W, H = round((e_ - w_) * QUAKE_PX_PER_DEG), round((n_ - s_) * QUAKE_PX_PER_DEG)
+    im = _mosaic(tiles, cols, rows, "RGBA", (0, 0, 0, 0))
+    xa = ((w_ + 180.0) / 360.0 * n - x0) * 256
+    xb = ((e_ + 180.0) / 360.0 * n - x0) * 256
+    im = im.resize((W, im.height), Image.NEAREST, box=(xa, 0, xb, im.height))
+    data, stride = im.tobytes(), W * 4
+    rows_out = []
+    for j in range(H):
+        lat = n_ - (j + 0.5) * (n_ - s_) / H
+        r = min(im.height - 1, max(0, int((_merc_y(lat, n) - y0) * 256)))
+        rows_out.append(data[r * stride:(r + 1) * stride])
+    out = Image.frombytes("RGBA", (W, H), b"".join(rows_out))
+    return _png(_fade(out, QUAKE_RAIN_ALPHA))
+
+
+async def _stitch(urls, make, *args):
+    """Fetch the grid's tiles, then make(tiles, *args) in a worker thread (Pillow
+    work must not hold up the event loop the earthquake push runs on)."""
+    tiles = await _tiles(urls)
+    try:
+        return await asyncio.to_thread(make, tiles, *args)
+    except BadTile as e:
+        cache._drop(urls[e.key])                 # passed the PNG check but won't decode: fetch it afresh next time
+        log.warning("radar: undecodable tile %s", urls[e.key])
+        raise ImageFailed() from e
+
+
+async def _image(key, make):
+    """(status, body) for a stitched image: cached once made; a failed tile → 502,
+    not cached, so the next ask tries again."""
+    hit = images.get(key)
+    if hit:
+        return hit
+
+    async def job():
+        try:
+            body = await make()
+        except ImageFailed:
+            return 502, b""
+        except Exception as e:                   # noqa: BLE001 - an undecodable tile, …
+            log.warning("radar: image %s failed (%s: %s)", key, type(e).__name__, str(e)[:200])
+            return 502, b""
+        images.put(key, 200, body)
+        return 200, body
+    return await _shared(key, job)
+
+
+def _rain_layer_ok(product, member, basetime, validtime):
+    return (member in MEMBERS.get(product, ()) and isinstance(basetime, str) and isinstance(validtime, str)
+            and bool(_STAMP.fullmatch(basetime)) and bool(_STAMP.fullmatch(validtime)))
+
+
+async def view_base(lat, lon, w, h):
+    """(status, JPEG) — the dark base map of a w×h city view."""
+    grid, crop = _view_grid(lat, lon, w, h)
+    x0, y0, cols, rows = grid
+    z = config.RADAR_ZOOM
+
+    async def make():
+        urls = {(i, j): base_tile_url(str(z), str(x0 + i), str(y0 + j)) for i in range(cols) for j in range(rows)}
+        return await _stitch(urls, _make_view_base, grid, crop, w, h)
+    return await _image(f"base/{z}/{lat}/{lon}/{w}x{h}", make)
+
+
+async def view_rain(lat, lon, w, h, product, member, basetime, validtime):
+    """(status, PNG) — one frame's rain over a w×h city view; 404 if the layer is invalid."""
+    if not _rain_layer_ok(product, member, basetime, validtime):
+        return 404, b""
+    grid, crop = _view_grid(lat, lon, w, h)
+    x0, y0, cols, rows = grid
+    z = config.RADAR_ZOOM
+
+    async def make():
+        urls = {(i, j): rain_tile_url(product, member, basetime, validtime, str(z), str(x0 + i), str(y0 + j))
+                for i in range(cols) for j in range(rows)}
+        return await _stitch(urls, _make_view_rain, grid, crop, w, h)
+    return await _image(f"rain/{z}/{lat}/{lon}/{w}x{h}/{product}/{member}/{basetime}/{validtime}", make)
+
+
+async def quake_rain(member, basetime, validtime):
+    """(status, PNG) — one hour of 降水短時間予報 over QUAKE_BOX for the earthquake map."""
+    if not _rain_layer_ok("rasrf", member, basetime, validtime):
+        return 404, b""
+    z = config.RADAR_QUAKE_ZOOM
+    w_, s_, e_, n_ = QUAKE_BOX
+    x0, x1 = _tile_x(w_, z), _tile_x(e_, z)
+    y0, y1 = _tile_y(n_, z), _tile_y(s_, z)
+    cols, rows = x1 - x0 + 1, y1 - y0 + 1
+
+    async def make():
+        urls = {(i, j): rain_tile_url("rasrf", member, basetime, validtime, str(z), str(x0 + i), str(y0 + j))
+                for i in range(cols) for j in range(rows)}
+        return await _stitch(urls, _make_quake_rain, x0, y0, cols, rows)
+    return await _image(f"quake/{z}/{member}/{basetime}/{validtime}", make)

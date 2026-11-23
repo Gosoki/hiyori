@@ -594,7 +594,7 @@ TAGS_METADATA = [
     {"name": "weather", "description": "気象庁 (JMA) today + weekly forecast and met.no hourly strip. Cached per city; keeps last-good on upstream failure."},
     {"name": "news", "description": "主要ニュース (Google News Top, with NERV severe alerts pinned) and the switchable AI・テック column."},
     {"name": "widgets", "description": "Bottom-bar widgets: 為替 (open.er-api), 新番 anime schedule (AniList, Jikan fallback), and 祝日 holidays (holidays-jp)."},
-    {"name": "radar", "description": "雨雲レーダー: 気象庁 nowcast / 降水短時間予報 frame list, and a caching proxy for the JMA rain tiles and the 地理院 base map (the page's CSP allows only 'self')."},
+    {"name": "radar", "description": "雨雲レーダー: 気象庁 nowcast / 降水短時間予報 frame list, and the JMA rain tiles / 地理院 base map stitched into one image per frame (the page's CSP allows only 'self')."},
     {"name": "earthquake", "description": "P2P地震情報: the active/most-recent quakes over HTTP, plus live EEW/quake push over the `/ws` WebSocket."},
     {"name": "ops", "description": "Liveness of every upstream. Nothing on screen changes when a feed dies (each column keeps its last-good data), so this is the only place a silent outage is visible."},
 ]
@@ -756,68 +756,77 @@ async def api_holiday():
 
 @app.get("/api/radar/frames", tags=["radar"], summary="Rain-radar animation frames")
 async def api_radar_frames(city: str = Query(None, description="City id from /api/cities; omitted → DEFAULT_CITY.")):
-    """`{zoom, lat, lon, now, frames}` for `city`'s map. `frames` run oldest → newest
-    as `{time (JST ISO), kind: obs|fcst, tile}`; append `/{z}/{x}/{y}.png` to `tile`.
+    """`{city, now, frames}` for `city`'s map. `frames` run oldest → newest as
+    `{time (JST ISO), kind: obs|fcst, layer}`; the images are
+    `/api/radar/view/{city}/{W}x{H}/base.jpg` and `/api/radar/view/{city}/{W}x{H}/{layer}.png`.
     `now` indexes the newest observation. Cached ~60 s, last-good on upstream
     failure; `frames: []` when there has never been a good list, or when the only
     one available is older than `radar.MAX_LIST_AGE`."""
     c = find_city(city or config.DEFAULT_CITY)
     data = await radar_feed.get("jma")
     frames = data["frames"] if radar.is_current(data) else []   # stale last-good → tablet shows noDataError
-    return {"zoom": config.RADAR_ZOOM, "lat": c["lat"], "lon": c["lon"],
-            "now": data["now"] if frames else 0, "frames": frames}
+    return {"city": c["id"], "now": data["now"] if frames else 0, "frames": frames}
 
 
 @app.get("/api/radar/quake", tags=["radar"], summary="Hourly rain outlook for the earthquake map")
 async def api_radar_quake():
-    """`{zoom, frames}` for the rain laid over the earthquake map: the 降水短時間予報
+    """`{box, frames}` for the rain laid over the earthquake map: the 降水短時間予報
     from the next hour to `RADAR_QUAKE_HOURS`, one frame per hour, oldest → newest,
-    as `{time (JST ISO), tile, coarse}`; append `/{zoom}/{x}/{y}.png` to `tile`.
-    `coarse` marks the hourly runs' 5-km numerical forecast (+7 h on). Shares the
-    `/api/radar/frames` cache; `frames: []` on failure or when only an old list is left."""
+    as `{time (JST ISO), image, coarse}`. Each image covers `box` = [lon W, lat S,
+    lon E, lat N] on a plain lon/lat grid (the map's own projection). `coarse` marks
+    the hourly runs' 5-km numerical forecast (+7 h on). Shares the `/api/radar/frames`
+    cache; `frames: []` on failure or when only an old list is left."""
     data = await radar_feed.get("jma")
     frames = (data.get("quake") or []) if radar.is_current(data) else []
-    return {"zoom": config.RADAR_QUAKE_ZOOM, "frames": frames}
+    return {"box": list(radar.QUAKE_BOX), "frames": frames}
 
 
-# 1x1 transparent PNG (the tablet stretches it to the tile's size).
-_EMPTY_PNG = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
-              b"\x1f\x15\xc4\x89\x00\x00\x00\x0bIDATx\x9cc`\x00\x02\x00\x00\x05\x00\x01z^\xab?\x00\x00"
-              b"\x00\x00IEND\xaeB`\x82")
-EMPTY_MAX_AGE = 600   # s; short, in case a 404 was a tile JMA had not published yet
-
-
-async def _tile_response(url, max_age, empty_on_404=False):
-    if not url:
-        return Response(status_code=404)          # invalid: never asked upstream
-    status, body = await radar.get_tile(url)
-    if status == 404 and empty_on_404:
-        return Response(_EMPTY_PNG, media_type="image/png",
-                        headers={"Cache-Control": f"public, max-age={EMPTY_MAX_AGE}"})
+def _image_response(status, body, media_type):
     if status != 200:
         return Response(status_code=status)
-    return Response(body, media_type="image/png",
-                    headers={"Cache-Control": f"public, max-age={max_age}"})
+    return Response(body, media_type=media_type,
+                    headers={"Cache-Control": f"public, max-age={radar.IMAGE_MAX_AGE}"})
 
 
-@app.get("/api/radar/tile/{product}/{member}/{basetime}/{validtime}/{z}/{x}/{y}.png",
-         tags=["radar"], summary="Rain tile (proxied from JMA)")
-async def api_radar_tile(product: str, member: str, basetime: str, validtime: str, z: str, x: str, y: str):
-    """A JMA rain tile as listed in `/api/radar/frames` or `/api/radar/quake`. Only
-    `RADAR_ZOOM` / `RADAR_QUAKE_ZOOM` and tiles over Japan are served; anything else is a 404
-    without an upstream request. JMA does not publish 降水短時間予報 tiles that lie
-    wholly outside its forecast domain (far-offshore sea): its 404 for a valid tile
-    is "no rain here", answered with a transparent PNG so the tablet doesn't flag
-    the frame as failed. A real upstream failure stays a 502."""
-    return await _tile_response(radar.rain_tile_url(product, member, basetime, validtime, z, x, y),
-                                radar.RAIN_MAX_AGE, empty_on_404=True)
+def _radar_city(city, size):
+    """(city, (w, h)) for a view path, or None when either part is not one we serve."""
+    wh = radar.view_size(size)
+    c = next((c for c in config.CITIES if c["id"] == city), None)
+    return (c, wh) if c and wh else None
 
 
-@app.get("/api/radar/base/{z}/{x}/{y}.png", tags=["radar"], summary="Base-map tile (proxied from 地理院)")
-async def api_radar_base(z: str, x: str, y: str):
-    """A 地理院タイル 淡色地図 tile for the radar map: `RADAR_ZOOM` only (the earthquake
-    overlay uses no base tiles), same bounding-box rules as the rain tiles."""
-    return await _tile_response(radar.base_tile_url(z, x, y), radar.BASE_MAX_AGE)
+@app.get("/api/radar/view/{city}/{size}/base.jpg", tags=["radar"], summary="City radar: dark base map")
+async def api_radar_view_base(city: str, size: str):
+    """The 地理院タイル 淡色地図 around `city`, turned dark, `size` = "WxH" (multiples of
+    `radar.VIEW_STEP`, at most `radar.VIEW_MAX`) with the city at the centre. 404 for
+    an unknown city or size, 502 while a tile it needs can't be fetched."""
+    v = _radar_city(city, size)
+    if not v:
+        return Response(status_code=404)
+    (c, (w, h)) = v
+    return _image_response(*await radar.view_base(c["lat"], c["lon"], w, h), "image/jpeg")
+
+
+@app.get("/api/radar/view/{city}/{size}/{product}/{member}/{basetime}/{validtime}.png",
+         tags=["radar"], summary="City radar: one frame's rain")
+async def api_radar_view_rain(city: str, size: str, product: str, member: str, basetime: str, validtime: str):
+    """One frame's rain (a `layer` from `/api/radar/frames`) over the same view as
+    `base.jpg`, transparent where it is dry. JMA does not publish tiles wholly
+    outside its forecast domain (far-offshore sea): that 404 is "no rain here".
+    A real upstream failure is a 502, not cached."""
+    v = _radar_city(city, size)
+    if not v:
+        return Response(status_code=404)
+    (c, (w, h)) = v
+    return _image_response(*await radar.view_rain(c["lat"], c["lon"], w, h, product, member, basetime, validtime),
+                           "image/png")
+
+
+@app.get("/api/radar/outlook/{member}/{basetime}/{validtime}.png", tags=["radar"],
+         summary="Earthquake map: one hour of rain")
+async def api_radar_outlook(member: str, basetime: str, validtime: str):
+    """One hour of 降水短時間予報 (an `image` from `/api/radar/quake`) over its `box`."""
+    return _image_response(*await radar.quake_rain(member, basetime, validtime), "image/png")
 
 
 def current_event():

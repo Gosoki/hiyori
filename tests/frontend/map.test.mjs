@@ -127,16 +127,15 @@ test("malformed region rows are survivable", () => {
 
 // ---- rain outlook ----------------------------------------------------------
 const FRAMES = [0, 1, 2].map((i) => ({ time: `2026-11-22T2${i}:00:00+09:00`, coarse: i === 2,
-                                       tile: `/api/radar/tile/rasrf/immed/20261122110000/2026112212${i}000` }));
+                                       image: `/api/radar/outlook/immed/20261122110000/2026112212${i}000.png` }));
+const BOX = [122, 23.5, 149.5, 46.5];   // radar.QUAKE_BOX: lon W, lat S, lon E, lat N
 const rainOf = (svg) => svg.children.filter((c) => c.attrs.class === "rain");
 const frameShown = (svg) => rainOf(svg)[0].children.map((g) => g.style.display !== "none");
 const num = (el, k) => parseFloat(el.attrs[k]);
-const tx = (lon, z) => (lon + 180) / 360 * 2 ** z;
-const ty = (lat, z) => { const r = lat * Math.PI / 180; return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z; };
 
 test("setRain lays one group per frame on both maps, above the fills and below the epicentre", () => {
   ctx.QuakeMap.paint([{ name: "東京都", scale: 50, label: "5強" }], { latitude: 35.69, longitude: 139.69 });
-  ctx.QuakeMap.setRain(FRAMES, 6);
+  ctx.QuakeMap.setRain(FRAMES, BOX);
   for (const svg of [ctx.mainSvg, ctx.insetSvg]) {
     const roots = rainOf(svg);
     assert.equal(roots.length, 1);
@@ -146,59 +145,49 @@ test("setRain lays one group per frame on both maps, above the fills and below t
     assert.equal(roots[0].attrs.viewBox, svg.attrs.viewBox, "the rain is clipped to the map's own frame");
     const groups = roots[0].children;
     assert.equal(groups.length, FRAMES.length);
-    const n = groups[0].children.length;
-    assert.ok(n >= 1);
     groups.forEach((g, i) => {
-      assert.equal(g.children.length, n);
-      g.children.forEach((img) => {
-        assert.equal(img.tagName, "image");
-        assert.equal(img.attrs.href, undefined, "no tile is fetched before its frame is asked for");
-        assert.match(img._src, new RegExp("^" + FRAMES[i].tile + "/6/\\d+/\\d+\\.png$"));
-        assert.equal(img.attrs.preserveAspectRatio, "none");
-      });
+      assert.equal(g.children.length, 1, "one stitched image per frame, not a tile grid");
+      const [img] = g.children;
+      assert.equal(img.tagName, "image");
+      assert.equal(img.attrs.href, undefined, "no image is fetched before its frame is asked for");
+      assert.equal(img._src, FRAMES[i].image);
+      assert.equal(img.attrs.preserveAspectRatio, "none");
     });
     assert.deepEqual(frameShown(svg), [true, false, false], "only the first frame is visible");
   }
-  // z6 tiles: the main map needs a handful, the inset one or two — not hundreds
-  assert.ok(rainOf(ctx.mainSvg)[0].children[0].children.length <= 30);
-  assert.ok(rainOf(ctx.insetSvg)[0].children[0].children.length <= 6);
 });
 
-test("the tiles cover each map's whole frame", () => {
+test("the image covers each map's whole frame", () => {
+  const py = fs.readFileSync(path.join(FE, "..", "backend", "radar.py"), "utf8");
+  assert.deepEqual(py.match(/^QUAKE_BOX = \(([^)]*)\)/m)[1].split(",").map(Number), BOX, "BOX is not radar.QUAKE_BOX");
   for (const svg of [ctx.mainSvg, ctx.insetSvg]) {
     const [, , W, H] = svg.attrs.viewBox.split(" ").map(Number);
-    const imgs = rainOf(svg)[0].children[0].children;
-    assert.ok(Math.min(...imgs.map((i) => num(i, "x"))) <= 0);
-    assert.ok(Math.min(...imgs.map((i) => num(i, "y"))) <= 0);
-    assert.ok(Math.max(...imgs.map((i) => num(i, "x") + num(i, "width"))) >= W);
-    assert.ok(Math.max(...imgs.map((i) => num(i, "y") + num(i, "height"))) >= H);
+    const [img] = rainOf(svg)[0].children[0].children;
+    assert.ok(num(img, "x") <= 0 && num(img, "y") <= 0);
+    assert.ok(num(img, "x") + num(img, "width") >= W && num(img, "y") + num(img, "height") >= H);
   }
 });
 
-// A point inside a Web-Mercator tile, located by the tile's own pixel grid, must
-// land where the map's equirectangular projection puts it (the epicentre marker).
+// The backend puts the rain on a plain lon/lat grid over BOX (tests/test_radar.py
+// checks that), so a point's place in the image is linear in lon and lat — and
+// must land where the map's projection puts it (the epicentre marker).
 function checkPlacement(svg, lat, lon) {
   ctx.QuakeMap.paint([], { latitude: lat, longitude: lon });
   const [ex, ey] = svg.lastChild.attrs.transform.match(/[-\d.]+/g).map(Number);
-  const X = Math.floor(tx(lon, 6)), Y = Math.floor(ty(lat, 6));
-  const img = rainOf(svg)[0].children[0].children.find((i) => i._src.endsWith(`/6/${X}/${Y}.png`));
-  assert.ok(img, `tile 6/${X}/${Y} is missing`);
-  const k = 1 + 1 / 256;                                   // the seam overlap
-  const px = num(img, "x") + (tx(lon, 6) - X) * num(img, "width") / k;
-  const py = num(img, "y") + (ty(lat, 6) - Y) * num(img, "height") / k;
-  // what is left is the Mercator curvature inside one z6 tile (≤ ~0.035° mid-tile)
-  // plus the marker's 2-decimal rounding: under 0.05 viewBox units ≈ 5 km ≈ 2 px on
-  // a tablet. Unplaced, a single Mercator image would be off by tens of km.
-  assert.ok(Math.abs(px - ex) < 0.05 && Math.abs(py - ey) < 0.05, `tile puts it at ${px},${py}, map at ${ex},${ey}`);
+  const [img] = rainOf(svg)[0].children[0].children;
+  const px = num(img, "x") + (lon - BOX[0]) / (BOX[2] - BOX[0]) * num(img, "width");
+  const py = num(img, "y") + (BOX[3] - lat) / (BOX[3] - BOX[1]) * num(img, "height");
+  // only the marker's 2-decimal rounding is left
+  assert.ok(Math.abs(px - ex) < 0.01 && Math.abs(py - ey) < 0.01, `image puts it at ${px},${py}, map at ${ex},${ey}`);
 }
 
-test("a tile is placed by its own corners, so it lines up with the map (main)", () => {
+test("the image is placed by its corners, so it lines up with the map (main)", () => {
   checkPlacement(ctx.mainSvg, 35.69, 139.69);   // 東京
   checkPlacement(ctx.mainSvg, 43.06, 141.35);   // 札幌, far from the projection's mean latitude
   checkPlacement(ctx.mainSvg, 31.6, 130.56);    // 鹿児島
 });
 
-test("a tile is placed by its own corners, so it lines up with the map (Okinawa inset)", () => {
+test("the image is placed by its corners, so it lines up with the map (Okinawa inset)", () => {
   checkPlacement(ctx.insetSvg, 26.21, 127.68);  // 那覇
 });
 
@@ -229,8 +218,8 @@ test("prefecture borders are redrawn above the rain, below the epicentre", () =>
 // Fire every image's load (or error) the way the browser would.
 const fire = (imgs, ev = "onload") => imgs.forEach((i) => i[ev]());
 const frameImgs = (i) => [ctx.mainSvg, ctx.insetSvg].flatMap((svg) => rainOf(svg)[0].children[i].children);
-test("loadRain fetches one frame at a time, on both maps, and settles when its tiles have", async () => {
-  ctx.QuakeMap.setRain(FRAMES, 6);
+test("loadRain fetches one frame at a time, on both maps, and settles when its images have", async () => {
+  ctx.QuakeMap.setRain(FRAMES, BOX);
   let settled = false;
   const p = ctx.QuakeMap.loadRain(1);
   p.then(() => { settled = true; });
@@ -241,27 +230,27 @@ test("loadRain fetches one frame at a time, on both maps, and settles when its t
   bad.onerror();
   fire(rest.slice(1));
   await new Promise((r) => setImmediate(r));
-  assert.equal(settled, false, "settled with a tile still loading");
+  assert.equal(settled, false, "settled with an image still loading");
   fire(rest.slice(0, 1));
   await p;
-  assert.equal(bad.style.visibility, "hidden", "a failed tile shows as a broken image");
+  assert.equal(bad.style.visibility, "hidden", "a failed image shows as a broken one");
   assert.ok(rest.every((i) => i.style.visibility !== "hidden"));
   await ctx.QuakeMap.loadRain(99);              // out of range: nothing to wait for
 });
 
 test("setRain again replaces the layers, clearRain removes them", () => {
-  ctx.QuakeMap.setRain(FRAMES.slice(0, 2), 6);
+  ctx.QuakeMap.setRain(FRAMES.slice(0, 2), BOX);
   ctx.QuakeMap.loadRain(0);
   const old = frameImgs(0);
-  ctx.QuakeMap.setRain(FRAMES, 6);
-  assert.ok(old.every((i) => i.attrs.href === undefined), "a replaced layer's tiles keep loading");
+  ctx.QuakeMap.setRain(FRAMES, BOX);
+  assert.ok(old.every((i) => i.attrs.href === undefined), "a replaced layer's images keep loading");
   assert.equal(rainOf(ctx.mainSvg).length, 1, "layers stacked");
   assert.equal(rainOf(ctx.insetSvg).length, 1);
   assert.equal(outlineOf(ctx.mainSvg).length, 1, "outlines stacked");
   ctx.QuakeMap.loadRain(2);
   const cur = frameImgs(2);
   ctx.QuakeMap.clearRain();
-  assert.ok(cur.every((i) => i.attrs.href === undefined), "detached tiles keep loading: drop their href");
+  assert.ok(cur.every((i) => i.attrs.href === undefined), "detached images keep loading: drop their href");
   assert.equal(rainOf(ctx.mainSvg).length, 0);
   assert.equal(rainOf(ctx.insetSvg).length, 0);
   assert.equal(outlineOf(ctx.mainSvg).length, 0);
@@ -272,7 +261,7 @@ test("setRain again replaces the layers, clearRain removes them", () => {
 
 test("rain asked for before the map has loaded is laid once it has", async () => {
   const fresh = load();
-  fresh.QuakeMap.setRain(FRAMES, 6);
+  fresh.QuakeMap.setRain(FRAMES, BOX);
   fresh.QuakeMap.showRain(1);
   let loaded = false;
   fresh.QuakeMap.loadRain(1).then(() => { loaded = true; });

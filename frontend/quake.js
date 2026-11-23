@@ -129,7 +129,8 @@ function showQuakeLayout(ev) {
   overlay.classList.toggle("is-eew", !!ev && ev.kind === "eew");
   overlay.classList.toggle("is-live", !!ev);   // system takeover (not a 🗾 browse): caution-tape frame
   document.getElementById("quake-toggle").classList.add("active");
-  startQuakeRain();
+  // a system takeover is about the quake alone: no rain (and none left over from a 🗾 browse)
+  if (ev) stopQuakeRain(); else startQuakeRain();
 }
 
 // Idle timer for a manually-opened overlay: return to the dashboard if untouched,
@@ -321,20 +322,21 @@ function hideQuake() {
 }
 
 // ---- rain outlook over the quake map ---------------------------------------
-// While the overlay is up, the next hours of 降水短時間予報 loop over the map in
-// JMA's own colours (/api/radar/quake; QuakeMap lays the tiles). Optional by
+// While a 🗾 browse is up (never on a system takeover), the next hours of 降水短時間予報 loop over the map in
+// JMA's own colours (/api/radar/quake; the backend stitches one image per hour). Optional by
 // design: it is asked for only after the quake is painted, a failure leaves the
 // screen as it was, and one fetch serves the whole time the overlay stays open —
 // switching quakes or list entries keeps the layers and the one timer chain.
-// Tiles load one frame ahead of the loop (QuakeMap.loadRain), never all at once:
+// Images load one frame ahead of the loop (QuakeMap.loadRain), never all at once:
 // the loop waits for a slow frame rather than flood the connections the quake
 // screen's own requests need.
 const QUAKE_RAIN_FRAME_MS = 800;   // per frame
 const QUAKE_RAIN_HOLD_MS = 2000;   // the last frame stays this long before the loop restarts
+const QUAKE_RAIN_IMAGE = /^\/api\/radar\/outlook\/(none|immed)\/\d{14}\/\d{14}\.png$/;
 let quakeRainFrames = [], quakeRainIdx = 0, quakeRainTimer = null;
 let quakeRainAsked = false;        // a fetch is out or its frames are laid, for this opening
 let quakeRainSeq = 0;              // bumped by every stop: a late response for a closed overlay is dropped
-let quakeRainNext = null;          // the next frame's tile load (QuakeMap.loadRain)
+let quakeRainNext = null;          // the next frame's image load (QuakeMap.loadRain)
 
 async function startQuakeRain() {
   if (quakeRainAsked || !window.QuakeMap || !window.QuakeMap.setRain || !window.QuakeMap.loadRain) return;
@@ -342,13 +344,15 @@ async function startQuakeRain() {
   const seq = quakeRainSeq;
   const d = await getJson("/api/radar/quake", null);
   if (seq !== quakeRainSeq || overlay.classList.contains("hidden")) return;
-  // only our own tile proxy ever becomes an image href
-  const frames = d && Array.isArray(d.frames) && Number.isInteger(d.zoom)
-    ? d.frames.filter((f) => f && typeof f.time === "string" && typeof f.tile === "string"
-                             && f.tile.startsWith("/api/radar/tile/")) : [];
+  // only a well-formed image of our own outlook route ever becomes an image href
+  const box = d && Array.isArray(d.box) && d.box.length === 4 && d.box.every(Number.isFinite)
+    && d.box[0] < d.box[2] && d.box[1] < d.box[3] ? d.box : null;
+  const frames = box && Array.isArray(d.frames)
+    ? d.frames.filter((f) => f && typeof f.time === "string" && typeof f.image === "string"
+                             && QUAKE_RAIN_IMAGE.test(f.image)) : [];
   if (!frames.length) return;
   try {
-    window.QuakeMap.setRain(frames, d.zoom);
+    window.QuakeMap.setRain(frames, box);
   } catch (_) {
     stopQuakeRain();
     return;
@@ -373,7 +377,7 @@ function showQuakeRainFrame(i) {
 }
 
 // The one timer chain: every start/stop/step clears it before re-arming. The
-// next frame's tiles start loading now; the step shows it once the delay is up
+// next frame's image starts loading now; the step shows it once the delay is up
 // AND they have loaded (or failed).
 function scheduleQuakeRainStep() {
   clearTimeout(quakeRainTimer);
@@ -393,7 +397,7 @@ function quakeRainStep() {
   });
 }
 
-// Stop the loop and drop every rain layer: a hidden overlay holds no timer and no tiles.
+// Stop the loop and drop every rain layer: a hidden overlay holds no timer and no images.
 function stopQuakeRain() {
   quakeRainSeq++;
   clearTimeout(quakeRainTimer);

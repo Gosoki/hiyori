@@ -60,13 +60,13 @@ const API = {
   "/api/earthquake/current": {},
   "/api/health": { status: "ok", degraded: [], quake: { connected: true, fallbackActive: false } },
   "/api/radar/frames": {
-    zoom: 8, lat: 35.69, lon: 139.69, now: 2,
+    city: "tokyo", now: 2,
     frames: [
-      { time: "2026-11-22T20:40:00+09:00", kind: "obs", tile: "/api/radar/tile/nowc/none/20261122114000/20261122114000" },
-      { time: "2026-11-22T20:50:00+09:00", kind: "obs", tile: "/api/radar/tile/nowc/none/20261122115000/20261122115000" },
-      { time: "2026-11-22T21:00:00+09:00", kind: "obs", tile: "/api/radar/tile/nowc/none/20261122120000/20261122120000" },
-      { time: "2026-11-22T21:10:00+09:00", kind: "fcst", tile: "/api/radar/tile/nowc/none/20261122120000/20261122121000" },
-      { time: "2026-11-23T00:00:00+09:00", kind: "fcst", tile: "/api/radar/tile/rasrf/immed/20261122115000/20261122150000" },
+      { time: "2026-11-22T20:40:00+09:00", kind: "obs", layer: "nowc/none/20261122114000/20261122114000" },
+      { time: "2026-11-22T20:50:00+09:00", kind: "obs", layer: "nowc/none/20261122115000/20261122115000" },
+      { time: "2026-11-22T21:00:00+09:00", kind: "obs", layer: "nowc/none/20261122120000/20261122120000" },
+      { time: "2026-11-22T21:10:00+09:00", kind: "fcst", layer: "nowc/none/20261122120000/20261122121000" },
+      { time: "2026-11-23T00:00:00+09:00", kind: "fcst", layer: "rasrf/immed/20261122115000/20261122150000" },
     ],
   },
 };
@@ -586,7 +586,7 @@ function spyRadarTimers(w) {
 const radarRain = (w) => [...w.document.querySelectorAll("#radar-map .radar-rain")];
 const shownRain = (w) => radarRain(w).filter((l) => l.classList.contains("on"));
 
-test("tapping the weather panel opens the radar: base layer, one rain layer per frame, city at the centre", async (t) => {
+test("tapping the weather panel opens the radar: one base image, one rain image per frame, city at the centre", async (t) => {
   const { w, $, txt, errs } = boot(t);
   await settle();
   const asked = [];
@@ -604,26 +604,29 @@ test("tapping the weather panel opens the radar: base layer, one rain layer per 
   assert.equal(txt("radar-time"), "20:40");
   assert.equal(txt("radar-kind"), "実況");
   assert.ok($("radar-status").classList.contains("hidden"));
-  // every rain layer uses the same grid as the base, with its frame's tile path
-  const n = base[0].children.length;
-  assert.ok(n >= 12, `${n} tiles cannot cover a 1024x768 viewport`);
+  // the backend stitches the tiles: no tile grid in the page, one image per layer,
+  // the viewport's size rounded up to 64 px (the city sits at the image's centre)
+  const W = w.innerWidth, H = w.innerHeight;
+  const vw = Math.ceil(W / 64) * 64, vh = Math.ceil(H / 64) * 64;
+  const view = `/api/radar/view/tokyo/${vw}x${vh}/`;
+  assert.equal(base[0].tagName, "IMG");
+  assert.equal(base[0].getAttribute("src"), view + "base.jpg");
   radarRain(w).forEach((l, i) => {
-    assert.equal(l.children.length, n);
-    assert.ok(l.firstChild.getAttribute("src").startsWith(RADAR.frames[i].tile + "/8/"));
+    assert.equal(l.tagName, "IMG");
+    assert.equal(l.getAttribute("src"), view + RADAR.frames[i].layer + ".png");
   });
-  // the tile holding Tokyo sits so that Tokyo lands on the viewport centre
-  const size = 256 * 2 ** 8;
-  const wx = (RADAR.lon + 180) / 360 * size;
-  const s = Math.sin(RADAR.lat * Math.PI / 180);
-  const wy = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * size;
-  const tx = Math.floor(wx / 256), ty = Math.floor(wy / 256);
-  const img = [...base[0].children].find((i) => i.getAttribute("src") === `/api/radar/base/8/${tx}/${ty}.png`);
-  assert.ok(img, "the city's own tile is missing");
+  assert.equal(w.document.querySelectorAll("#radar-map img").length, RADAR.frames.length + 1, "one image per layer");
+  // each image is centred on the viewport, so the city lands on its centre
   const px = (el, k) => parseFloat(el.style[k]);
-  const cx = px(base[0], "left") + px(img, "left") + (wx - tx * 256);
-  const cy = px(base[0], "top") + px(img, "top") + (wy - ty * 256);
-  assert.ok(Math.abs(cx - w.innerWidth / 2) <= 1 && Math.abs(cy - w.innerHeight / 2) <= 1, `city at ${cx},${cy}`);
-  assert.ok(w.document.querySelector("#radar-map .radar-marker"), "no city marker");
+  for (const img of [base[0], ...radarRain(w)]) {
+    assert.ok(Math.abs(px(img, "left") + vw / 2 - W / 2) <= 1 && Math.abs(px(img, "top") + vh / 2 - H / 2) <= 1);
+    assert.equal(img.width, vw);
+    assert.equal(img.height, vh);
+  }
+  const marker = w.document.querySelector("#radar-map .radar-marker");
+  assert.ok(marker, "no city marker");
+  assert.equal(px(marker, "left"), W / 2);
+  assert.equal(px(marker, "top"), H / 2);
 });
 
 test("the radar loop plays every frame, holds the last one, then wraps", async (t) => {
@@ -674,7 +677,7 @@ test("closing the radar stops the loop and frees every layer", async (t) => {
   assert.deepEqual(spy.idle, [5 * 60 * 1000], "a wall tablet must return to the dashboard by itself");
   $("radar-close").click();
   assert.ok($("radar-overlay").classList.contains("hidden"));
-  assert.equal($("radar-map").children.length, 0, "tile layers left in the DOM");
+  assert.equal($("radar-map").children.length, 0, "images left in the DOM");
   assert.equal(spy.live.size, 0, "the animation kept running");
   assert.equal(ev("radarTimer"), null);
   assert.equal(ev("radarIdleTimer"), null);
@@ -687,27 +690,30 @@ test("closing the radar stops the loop and frees every layer", async (t) => {
   assert.equal(spy.live.size, 0);
 });
 
-test("the radar re-lays its tiles for a new viewport", async (t) => {
+test("the radar asks for images of the new size on a new viewport", async (t) => {
   const { w, ev } = boot(t);
   await settle();
   ev("openRadar()");
   await settle();
   ev("radarStep(); radarStep();");
-  const before = w.document.querySelector("#radar-map .radar-base").children.length;
   Object.defineProperty(w, "innerWidth", { value: 400, configurable: true });
   Object.defineProperty(w, "innerHeight", { value: 1200, configurable: true });
   w.dispatchEvent(new w.Event("resize"));
   await settle();
   const base = w.document.querySelectorAll("#radar-map .radar-base");
   assert.equal(base.length, 1);
-  assert.notEqual(base[0].children.length, before, "the grid was not rebuilt");
+  assert.equal(base[0].getAttribute("src"), "/api/radar/view/tokyo/448x1216/base.jpg", "not rebuilt for the new size");
+  assert.ok(radarRain(w).every((l) => l.getAttribute("src").startsWith("/api/radar/view/tokyo/448x1216/")));
   assert.equal(radarRain(w).length, RADAR.frames.length);
   assert.deepEqual(shownRain(w), [radarRain(w)[2]], "the rebuild lost the current frame");
   ev("closeRadar()");
 });
 
 test("no radar frames (or no response) shows a message, not a blank screen", async (t) => {
-  for (const body of [{ ...RADAR, frames: [] }, undefined, { ...RADAR, frames: [{ time: "x", kind: "obs", tile: "//evil/x" }] }]) {
+  const junk = [{ time: "x", kind: "obs", layer: "../../evil" }, { time: "x", kind: "obs", layer: "nowc/none/1/2" },
+                { time: "x", kind: "obs", tile: "/api/radar/tile/nowc/none/20261122114000/20261122114000" }];
+  for (const body of [{ ...RADAR, frames: [] }, undefined, { ...RADAR, frames: junk }, { ...RADAR, city: "" },
+                      { now: 2, frames: RADAR.frames }]) {
     const { w, $, txt, ev } = boot(t, { api: { "/api/radar/frames": body } });
     await settle();
     const spy = spyRadarTimers(w);
@@ -724,7 +730,7 @@ test("no radar frames (or no response) shows a message, not a blank screen", asy
   }
 });
 
-test("a rain frame with a failed tile is labelled, not shown as a dry sky; one retry can heal it", async (t) => {
+test("a rain frame whose image failed is labelled, not shown as a dry sky; one retry can heal it", async (t) => {
   const { w, $, ev, txt } = boot(t);
   await settle();
   const retries = [];
@@ -733,7 +739,7 @@ test("a rain frame with a failed tile is labelled, not shown as a dry sky; one r
   ev("openRadar()");
   await settle();
   const fail = (img) => img.dispatchEvent(new w.Event("error"));
-  const bad = radarRain(w)[1].children[3];
+  const bad = radarRain(w)[1];
   fail(bad);
   assert.equal(txt("radar-kind"), "実況", "frame 0 loaded fine and must keep its label");
   ev("radarStep()");
@@ -743,18 +749,18 @@ test("a rain frame with a failed tile is labelled, not shown as a dry sky; one r
   ev("radarStep()");
   assert.equal(txt("radar-kind"), "実況");
   assert.ok(!$("radar-kind").classList.contains("err"));
-  // a tile failing while its frame is on screen relabels it at once
-  fail(radarRain(w)[2].children[0]);
+  // an image failing while its frame is on screen relabels it at once
+  fail(radarRain(w)[2]);
   assert.equal(txt("radar-kind"), ev('t("noDataError")'));
-  // exactly one delayed retry per tile, and a success puts the tile back
+  // exactly one delayed retry per image, and a success puts it back
   fail(bad);
-  assert.equal(retries.length, 2, "one retry per failed tile, never a loop");
+  assert.equal(retries.length, 2, "one retry per failed image, never a loop");
   ev("radarStep(); radarStep(); radarStep(); radarStep();");             // back to frame 1
   bad.dispatchEvent(new w.Event("load"));
   assert.equal(bad.style.visibility, "");
   assert.equal(txt("radar-kind"), "実況");
   ev("closeRadar()");
-  retries.forEach((fn) => fn());                                         // late retries on removed tiles
+  retries.forEach((fn) => fn());                                         // late retries on removed images
   assert.equal($("radar-map").children.length, 0);
 });
 
@@ -797,7 +803,7 @@ test("the radar has no view toggle and always shows the city at RADAR_ZOOM", asy
   assert.equal(w.document.querySelectorAll("#radar-overlay button").length, 1, "only ✕ is left");
   assert.equal(ev("typeof toggleRadarView"), "undefined");
   const imgs = [...w.document.querySelectorAll("#radar-map img")].map((i) => i.getAttribute("src"));
-  assert.ok(imgs.length && imgs.every((s) => /\/8\/\d+\/\d+\.png$/.test(s)), "city view must be z8 only");
+  assert.ok(imgs.length && imgs.every((s) => s.startsWith("/api/radar/view/tokyo/")), "city view only");
   const text = (l) => { ev(`lang="${l}"; applyI18n();`); return w.document.getElementById("radar-overlay").textContent; };
   for (const l of ["ja", "zh", "en"]) assert.doesNotMatch(text(l), /全国|地域|本地|Japan|Local/, l);
   const i18n = fs.readFileSync(path.join(FE, "i18n.js"), "utf8");
@@ -815,7 +821,7 @@ function rainMap(w) {
   w.eval(`window.QuakeMap = {
     init: function () {},
     paint: function () { window.__rainLog.push("paint"); },
-    setRain: function (f, z) { window.__rainLog.push(["setRain", f.length, z]); },
+    setRain: function (f, box) { window.__rainLog.push(["setRain", f.length, box]); },
     loadRain: function (i) { window.__rainLog.push(["loadRain", i]); return (window.__rainLoad || Promise.resolve.bind(Promise))(i); },
     showRain: function (i) { window.__rainLog.push(["showRain", i]); },
     clearRain: function () { window.__rainLog.push("clearRain"); },
@@ -829,7 +835,7 @@ function rainMap(w) {
     loads: () => log.filter((e) => Array.isArray(e) && e[0] === "loadRain").map((e) => e[1]),
   };
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));   // lets a step's tile wait resolve
+const tick = () => new Promise((r) => setTimeout(r, 0));   // lets a step's image wait resolve
 function spyQuakeRainTimers(w) {
   const live = new Set(), delays = [];
   const st = w.setTimeout.bind(w), ct = w.clearTimeout.bind(w);
@@ -844,26 +850,29 @@ function spyQuakeRainTimers(w) {
   return { live, delays };
 }
 // times relative to the real clock, so the "+Nh" label is deterministic
+const BOX = [122, 23.5, 149.5, 46.5];
 const outlook = (n = 3) => ({
-  zoom: 6,
+  box: BOX,
   frames: Array.from({ length: n }, (_, i) => ({
     time: new Date(Date.now() + (i + 1) * 3600e3).toISOString(), coarse: i === n - 1,
-    tile: `/api/radar/tile/rasrf/${i === n - 1 ? "none" : "immed"}/20261122110000/2026112212${i}000`,
+    image: `/api/radar/outlook/${i === n - 1 ? "none" : "immed"}/20261122110000/2026112212${i}000.png`,
   })),
 });
 
-test("a quake screen loops the rain outlook, asked for only after the quake is painted", async (t) => {
+// The rain outlook is a 🗾-browse feature: open the screen the way a person does.
+const browse = (ev, ...qs) => ev(`recentQuakes=${JSON.stringify(qs.length ? qs : [quake()])}; toggleQuakeLayout();`);
+test("a 🗾 browse loops the rain outlook, asked for only after the quake is painted", async (t) => {
   const OUT = outlook();
   const { w, ev, $, txt, errs } = boot(t, { api: { "/api/radar/quake": OUT } });
   await settle();
   const map = rainMap(w);
   const spy = spyQuakeRainTimers(w);
-  ev(`handleQuake(${JSON.stringify(quake())})`);
+  browse(ev);
   assert.equal(map.log[0], "paint", "the quake must be painted before the rain is even asked for");
   await settle();
   assert.deepEqual(errs, []);
   assert.deepEqual(JSON.parse(JSON.stringify(map.log.slice(0, 6))),   // entries come from the page's realm
-                   ["paint", "fetch", ["setRain", 3, 6], ["loadRain", 0], ["showRain", 0], ["loadRain", 1]]);
+                   ["paint", "fetch", ["setRain", 3, BOX], ["loadRain", 0], ["showRain", 0], ["loadRain", 1]]);
   assert.ok(!$("quake-rain").classList.contains("hidden"));
   assert.equal(txt("quake-rain"), `雨 +1h ${ev(`radarClock(${JSON.stringify(OUT.frames[0].time)})`)}`);
   assert.deepEqual(spy.delays, [ev("QUAKE_RAIN_FRAME_MS")]);
@@ -890,7 +899,7 @@ test("the rain label carries no coarse mark in any language", async (t) => {
   rainMap(w);
   for (const l of ["ja", "zh", "en"]) {
     ev(`lang="${l}"; applyI18n();`);
-    ev(`handleQuake(${JSON.stringify(quake())})`);
+    browse(ev);
     await settle();
     assert.match(txt("quake-rain"), /^\S+ \+1h \d\d:\d\d$/, l);
     assert.doesNotMatch(txt("quake-rain"), /粗|coarse/i, l);
@@ -900,27 +909,27 @@ test("the rain label carries no coarse mark in any language", async (t) => {
     assert.doesNotMatch(fs.readFileSync(path.join(FE, f), "utf8"), /quakeRainCoarse|\.coarse\b|f\.coarse/, f);
 });
 
-// The tablet has ~6 connections to this host: the loop asks one frame's tiles
+// The tablet has ~6 connections to this host: the loop asks one frame's image
 // at a time and never shows a frame before they are in.
-test("the rain loop waits for the next frame's tiles; a wait outliving the screen is dropped", async (t) => {
+test("the rain loop waits for the next frame's image; a wait outliving the screen is dropped", async (t) => {
   const { w, ev, $ } = boot(t, { api: { "/api/radar/quake": outlook(4) } });
   await settle();
   const map = rainMap(w);
   const spy = spyQuakeRainTimers(w);
   const gates = {};
   w.__rainLoad = (i) => new w.Promise((r) => { gates[i] = r; });
-  ev(`handleQuake(${JSON.stringify(quake())})`);
+  browse(ev);
   await settle();
   assert.deepEqual(map.loads(), [0], "more than the first frame asked for");
-  assert.deepEqual(map.shown(), [], "frame 0 shown before its tiles");
+  assert.deepEqual(map.shown(), [], "frame 0 shown before its image");
   assert.equal(spy.live.size, 0);
   gates[0]();
   await tick();
   assert.deepEqual(map.shown(), [0]);
   assert.deepEqual(map.loads(), [0, 1], "the next frame is fetched while this one shows");
-  ev("quakeRainStep()");                  // the delay is up, frame 1's tiles are not
+  ev("quakeRainStep()");                  // the delay is up, frame 1's image is not
   await tick();
-  assert.deepEqual(map.shown(), [0], "ran ahead of the tiles");
+  assert.deepEqual(map.shown(), [0], "ran ahead of the image");
   assert.equal(spy.live.size, 0);
   gates[1]();
   await tick();
@@ -941,7 +950,7 @@ test("hiding the quake screen stops the loop and drops the rain; showing it agai
   await settle();
   const map = rainMap(w);
   const spy = spyQuakeRainTimers(w);
-  ev(`handleQuake(${JSON.stringify(quake())})`);
+  browse(ev);
   await settle();
   $("quake-close").click();
   assert.ok($("quake-overlay").classList.contains("hidden"));
@@ -950,11 +959,11 @@ test("hiding the quake screen stops the loop and drops the rain; showing it agai
   assert.equal(ev("quakeRainTimer"), null);
   assert.ok($("quake-rain").classList.contains("hidden"));
   assert.equal($("quake-rain").textContent, "");
-  // new quakes, a follow-up bulletin and a second takeover while it is up
-  ev(`handleQuake(${JSON.stringify(quake({ id: "2", originTime: "2026/08/05 11:00:00" }))})`);
-  ev(`handleQuake(${JSON.stringify(quake({ id: "2", originTime: "2026/08/05 11:00:00", bulletin: "s" }))})`);
+  // open it again and flip through the list while it is up
+  browse(ev, quake({ id: "2", originTime: "2026/08/05 11:00:00" }), quake({ id: "3", originTime: "2026/08/05 12:00:00" }));
   await settle();
-  ev(`handleQuake(${JSON.stringify(quake({ id: "3", originTime: "2026/08/05 12:00:00" }))})`);
+  ev("selectRecent(1)");
+  ev("selectRecent(0)");
   await settle();
   assert.equal(map.count("fetch"), 2, "one fetch per opening, reused while it stays open");
   assert.equal(map.count("setRain"), 2);
@@ -987,15 +996,20 @@ test("manual 🗾 browsing shows the rain too, and picking another quake keeps i
 
 test("no rain (failure, empty, junk, or a throwing map) leaves the quake screen exactly as before", async (t) => {
   const good = outlook();
-  const bodies = [undefined, { zoom: 6, frames: [] }, { frames: good.frames },
-                  { zoom: 6, frames: [{ time: "x", tile: "//evil/x" }, { tile: "/api/radar/tile/x" }] }, "throw"];
+  const bodies = [undefined, { box: BOX, frames: [] }, { frames: good.frames },
+                  { box: [122, 23.5, 149.5], frames: good.frames }, { box: [149.5, 23.5, 122, 46.5], frames: good.frames },
+                  { box: [122, "23.5", 149.5, 46.5], frames: good.frames },
+                  { box: BOX, frames: [{ time: "x", image: "//evil/x.png" }, { image: "/api/radar/outlook/x" },
+                                       { time: "x", image: "/api/radar/outlook/immed/1/2.png" },
+                                       { time: "x", tile: "/api/radar/tile/rasrf/immed/20261122110000/20261122120000" }] },
+                  "throw"];
   for (const body of bodies) {
     const { w, ev, $, txt, errs } = boot(t, { api: { "/api/radar/quake": body === "throw" ? good : body } });
     await settle();
     const map = rainMap(w);
     if (body === "throw") ev('QuakeMap.setRain = function () { throw new Error("boom"); };');
     const spy = spyQuakeRainTimers(w);
-    ev(`handleQuake(${JSON.stringify(quake())})`);
+    browse(ev);
     await settle();
     assert.deepEqual(errs, [], JSON.stringify(body));
     assert.ok(!$("quake-overlay").classList.contains("hidden"));
@@ -1013,12 +1027,38 @@ test("a rain response that lands after the quake screen closed is dropped", asyn
   await settle();
   const map = rainMap(w);
   const spy = spyQuakeRainTimers(w);
-  ev(`handleQuake(${JSON.stringify(quake())})`);
+  browse(ev);
   ev("closeQuake()");
   await settle();
   assert.equal(map.count("setRain"), 0);
   assert.ok($("quake-rain").classList.contains("hidden"));
   assert.equal(spy.live.size, 0);
+});
+
+test("a system takeover shows no rain, and drops the rain of a 🗾 browse it replaces", async (t) => {
+  const { w, ev, $ } = boot(t, { api: { "/api/radar/quake": outlook() } });
+  await settle();
+  const map = rainMap(w);
+  const spy = spyQuakeRainTimers(w);
+  for (const q of [quake(), quake({ kind: "eew", id: "E1", bulletin: "1予報", warn: false, maxScale: 40, maxIntensity: "4" })]) {
+    ev(`handleQuake(${JSON.stringify(q)})`);
+    await settle();
+    assert.ok(!$("quake-overlay").classList.contains("hidden"), q.kind);
+    assert.equal(map.count("fetch"), 0, `${q.kind}: rain asked for on a takeover`);
+    assert.ok($("quake-rain").classList.contains("hidden"));
+    ev("hideQuake(); dismissedBase=null;");
+  }
+  browse(ev);
+  await settle();
+  assert.equal(map.count("setRain"), 1);
+  assert.equal(spy.live.size, 1);
+  ev(`handleQuake(${JSON.stringify(quake({ id: "7", originTime: "2026/08/05 16:00:00" }))})`);
+  await settle();
+  assert.ok($("quake-overlay").classList.contains("is-live"));
+  assert.equal(map.log.at(-1), "clearRain", "the browse's rain stayed under the takeover");
+  assert.equal(spy.live.size, 0);
+  assert.ok($("quake-rain").classList.contains("hidden"));
+  ev("hideQuake()");
 });
 
 // -------------------------------------------------------------------- i18n
