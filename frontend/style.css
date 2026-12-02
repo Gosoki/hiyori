@@ -94,8 +94,9 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   justify-content: space-between;
   gap: var(--gap);
   padding: 0 clamp(2px, 0.5vmin, 8px);
+  --fs-top: clamp(24px, 4vmin, 58px);   /* city name + top-bar icons: between lg and the clock's xl */
 }
-.brand { font-size: var(--fs-lg); font-weight: 700; flex: 1 1 0; min-width: 0; }
+.brand { font-size: var(--fs-top); font-weight: 700; flex: 1 1 0; min-width: 0; }
 #city { cursor: pointer; }
 #city:hover { color: var(--accent); }
 .clock { text-align: center; line-height: 1.05; }
@@ -105,13 +106,13 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 .topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--gap); flex: 1 1 0; min-width: 0; }
 #quake-toggle {
   background: none; border: none; color: var(--text-dim);
-  font-size: var(--fs-lg); cursor: pointer; line-height: 1; padding: 0.4vmin;
+  font-size: var(--fs-top); cursor: pointer; line-height: 1; padding: 0.4vmin;
 }
 #quake-toggle:hover { color: var(--text); }
 #quake-toggle.active { color: var(--accent); }
 #link-btn {
   background: none; border: none; cursor: pointer; line-height: 1; padding: 0.4vmin;
-  font-size: var(--fs-lg); display: flex; align-items: center; margin-inline: auto;
+  font-size: var(--fs-top); display: flex; align-items: center; margin-inline: auto;
 }
 #link-btn img { width: 1em; height: 1em; object-fit: contain; }
 #weather { cursor: pointer; }   /* the whole panel opens the rain radar */
