@@ -52,6 +52,7 @@ window.I18N = {
     stale: "更新停止",
     feedNoLink: "この画面はサーバーに接続できていません（地震速報を受信できません）",
     nightDim: "夜間減光（23〜6時）",
+    customLink: "カスタムリンク（上部ボタン・空欄で非表示）",
     on: "オン",
     off: "オフ",
     tsunamiMap: {
@@ -114,6 +115,7 @@ window.I18N = {
     stale: "更新已停止",
     feedNoLink: "此屏幕未连接到服务器（收不到地震速报）",
     nightDim: "夜间减光（23〜6 点）",
+    customLink: "自定义链接（顶部按钮，留空则隐藏）",
     on: "开",
     off: "关",
     tsunamiMap: {
@@ -176,6 +178,7 @@ window.I18N = {
     stale: "Stale",
     feedNoLink: "This screen is not connected to the server (no quake push)",
     nightDim: "Night dimming (23:00–06:00)",
+    customLink: "Custom link (top-bar button; empty hides it)",
     on: "On",
     off: "Off",
     tsunamiMap: {

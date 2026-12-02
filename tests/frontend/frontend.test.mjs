@@ -172,7 +172,7 @@ test("hostile upstream strings render as text, never as markup", async (t) => {
   ev(`lastAnime=[{time:"01:00",title:${J}}]; renderAnime(lastAnime)`);
   ev(`fillNewsList("news-ai",[{title:${J},source:${J},link:"x"}],"ja")`);
   ev(`renderHourly([{hour:1,temp:1,icon:"x",text:"y",precip:${J}}])`);
-  assert.equal(w.document.querySelectorAll("img, iframe, [onerror]").length, 0, "markup was injected");
+  assert.equal(w.document.querySelectorAll("img:not(#link-ico), iframe:not(#link-frame), [onerror]").length, 0, "markup was injected");
   assert.ok(w.document.body.textContent.includes("<img src=x"), "payload should survive as literal text");
   assert.ok(!txt("hourly").includes("mm"), "non-numeric precipitation rendered");
 });
@@ -434,6 +434,47 @@ test("the settings panel closes on a backdrop tap and sits below the quake overl
   const css = fs.readFileSync(path.join(FE, "style.css"), "utf8");
   const z = (sel) => Number((css.match(new RegExp(sel.replace(/[#.]/g, "\\$&") + "\\s*\\{[^}]*z-index:\\s*(\\d+)")) || [])[1]);
   assert.ok(z("#settings-overlay") < z("#quake-overlay"), `settings z=${z("#settings-overlay")} must be below quake z=${z("#quake-overlay")}`);
+});
+
+test("the custom link: set in settings, shows a top-bar button, frames the page", async (t) => {
+  const { w, $, ev, errs } = boot(t, { setup: (w2) => w2.localStorage.clear() });
+  await settle();
+  assert.deepEqual(errs, []);
+  assert.ok($("link-btn").classList.contains("hidden"), "no link set, yet the button shows");
+  const set = (v) => { $("link-input").value = v; $("link-input").dispatchEvent(new w.Event("change")); };
+
+  set("javascript:alert(1)");                       // never saved, never framed
+  assert.ok($("link-input").classList.contains("invalid"));
+  assert.equal(w.localStorage.getItem("customLink"), null);
+  assert.ok($("link-btn").classList.contains("hidden"));
+
+  set(" http://10.0.0.190:12347/home ");
+  assert.equal(w.localStorage.getItem("customLink"), "http://10.0.0.190:12347/home");
+  assert.ok(!$("link-btn").classList.contains("hidden"));
+  assert.equal($("link-ico").getAttribute("src"), "http://10.0.0.190:12347/favicon.ico");
+  // the button sits between the clock and the 🗾 toggle
+  assert.equal($("link-btn").nextElementSibling, $("quake-toggle"));
+
+  $("link-btn").click();
+  assert.ok(!$("link-overlay").classList.contains("hidden"));
+  assert.equal($("link-frame").getAttribute("src"), "http://10.0.0.190:12347/home");
+  $("link-close").click();
+  assert.ok($("link-overlay").classList.contains("hidden"));
+  assert.equal($("link-frame").getAttribute("src"), "about:blank");
+
+  $("link-ico").dispatchEvent(new w.Event("error"));   // site has no favicon → 🔗
+  assert.ok($("link-ico").classList.contains("hidden"));
+  assert.ok(!$("link-fallback").classList.contains("hidden"));
+
+  set("");                                           // empty clears it
+  assert.equal(w.localStorage.getItem("customLink"), null);
+  assert.ok($("link-btn").classList.contains("hidden"));
+  ev("openLink()");
+  assert.ok($("link-overlay").classList.contains("hidden"), "opened with no link set");
+
+  const css = fs.readFileSync(path.join(FE, "style.css"), "utf8");
+  const z = (sel) => Number((css.match(new RegExp(sel.replace(/[#.]/g, "\\$&") + "\\s*\\{[^}]*z-index:\\s*(\\d+)")) || [])[1]);
+  assert.ok(z("#link-overlay") < z("#quake-overlay"), "the link overlay must sit below the quake overlay");
 });
 
 test("a NERV item flagged for the banner shows it, and it ages out", async (t) => {

@@ -116,6 +116,61 @@ document.getElementById("night-btn").onclick = () => {
   armSettingsIdle();
 };
 
+// ---- custom link (per device) ----------------------------------------------
+// One page of the household's own (e.g. a home-control panel) behind a top-bar
+// button, framed full screen. Icon = that site's /favicon.ico, 🔗 if it has none.
+// The overlay sits below the quake overlay and closes itself like the radar —
+// clicks inside a cross-origin frame never reach us, so it is time since opening.
+const LINK_IDLE_MS = 5 * 60 * 1000;
+let linkIdleTimer = null;
+function validLink(s) {
+  try {
+    const u = new URL(String(s).trim());
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+  } catch (_) { return ""; }
+}
+let customLink = validLink(localStorage.getItem("customLink") || "");
+function applyCustomLink() {
+  const btn = document.getElementById("link-btn");
+  const ico = document.getElementById("link-ico");
+  btn.classList.toggle("hidden", !customLink);
+  if (!customLink) return;
+  btn.title = new URL(customLink).host;
+  const src = new URL("/favicon.ico", customLink).href;
+  if (ico.getAttribute("src") === src) return;      // keep the 🔗 fallback if it already failed
+  document.getElementById("link-fallback").classList.add("hidden");
+  ico.classList.remove("hidden");
+  ico.src = src;
+}
+document.getElementById("link-ico").onerror = () => {
+  document.getElementById("link-ico").classList.add("hidden");
+  document.getElementById("link-fallback").classList.remove("hidden");
+};
+function openLink() {
+  if (!customLink) return;
+  document.getElementById("link-frame").src = customLink;
+  document.getElementById("link-overlay").classList.remove("hidden");
+  clearTimeout(linkIdleTimer);
+  linkIdleTimer = setTimeout(closeLink, LINK_IDLE_MS);
+}
+function closeLink() {
+  clearTimeout(linkIdleTimer);
+  document.getElementById("link-overlay").classList.add("hidden");
+  document.getElementById("link-frame").src = "about:blank";   // unload it: no background polling
+}
+const linkInput = document.getElementById("link-input");
+linkInput.value = customLink;
+linkInput.addEventListener("input", () => { linkInput.classList.remove("invalid"); armSettingsIdle(); });
+linkInput.addEventListener("change", () => {
+  const raw = linkInput.value.trim(), url = validLink(raw);
+  if (raw && !url) { linkInput.classList.add("invalid"); return; }   // not saved
+  customLink = url;
+  if (url) localStorage.setItem("customLink", url); else localStorage.removeItem("customLink");
+  linkInput.value = url;
+  applyCustomLink();
+});
+applyCustomLink();
+
 // ---- settings --------------------------------------------------------------
 // A stray tap on the wall opens this; nobody closes it. So: it closes itself after
 // a minute untouched, a tap on the dark backdrop closes it, and (style.css) it
@@ -173,6 +228,8 @@ document.getElementById("quake-toggle").onclick = toggleQuakeLayout;
 document.getElementById("quake-close").onclick = closeQuake;
 document.getElementById("weather").onclick = openRadar;   // tap anywhere on the weather panel
 document.getElementById("radar-close").onclick = closeRadar;
+document.getElementById("link-btn").onclick = openLink;
+document.getElementById("link-close").onclick = closeLink;
 
 // ---- init ------------------------------------------------------------------
 async function init() {

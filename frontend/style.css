@@ -107,6 +107,11 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 }
 #quake-toggle:hover { color: var(--text); }
 #quake-toggle.active { color: var(--accent); }
+#link-btn {
+  background: none; border: none; cursor: pointer; line-height: 1; padding: 0.4vmin;
+  font-size: var(--fs-lg); display: flex; align-items: center;
+}
+#link-btn img { width: 1em; height: 1em; object-fit: contain; }
 #weather { cursor: pointer; }   /* the whole panel opens the rain radar */
 /* Live quake feed degraded: a dot on the 🗾 button, since every other symptom of a
    dead upstream is invisible (the dashboard just keeps showing its last-good data).
@@ -604,6 +609,12 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 }
 
 /* ============================ Settings ============================ */
+/* custom link: same layer as the radar, BELOW the earthquake overlay (1000) */
+#link-overlay {
+  position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 900;
+  background: #141414;
+}
+#link-frame { display: block; width: 100%; height: 100%; border: 0; background: #141414; }
 #settings-overlay {
   /* BELOW the earthquake overlay (1000): a settings panel someone forgot to close
      must never sit on top of an EEW. Above everything else. */
@@ -636,6 +647,15 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 .lang-options button.active { border-color: var(--accent); color: var(--accent); }
 .city-options { display: grid; grid-template-columns: repeat(3, 1fr); }
 .city-options button { text-align: center; padding: clamp(8px, 1.4vmin, 16px) clamp(4px, 0.8vmin, 10px); font-size: var(--fs-sm); }
+#link-input {
+  display: block; width: 100%; box-sizing: border-box;
+  padding: clamp(8px, 1.4vmin, 18px);
+  background: var(--bg-card); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  font-size: var(--fs-md); margin-bottom: var(--gap);
+}
+#link-input:focus { outline: none; border-color: var(--accent); }
+#link-input.invalid { border-color: var(--danger); }
 .fs-btn {
   width: 100%;
   padding: clamp(8px, 1.4vmin, 18px);
