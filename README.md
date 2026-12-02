@@ -36,8 +36,15 @@
 **一键部署**（Debian/Ubuntu，root；装 uv+Python+依赖、注册 systemd 服务并启动）：
 
 ```bash
-bash deploy.sh    # 幂等，升级时 git pull 后重跑即可；会询问端口(回车=12345)，PORT=xxxx 预设可跳过询问
+bash install.sh    # 幂等，升级重跑即可（会先自动 git pull）；会询问端口(回车=12345)，PORT=xxxx 预设可跳过询问
 ```
+
+| 操作 | 命令 |
+|---|---|
+| 升级 | `bash install.sh`（先 `git pull --ff-only`，拉到新代码就用新版脚本重来；本地改过代码时停下提示） |
+| 用现有代码重装、不拉更新 | `bash install.sh --no-pull` |
+| 卸载服务（保留 `backend/.venv`） | `bash install.sh --uninstall` |
+| 卸载并删除 `backend/.venv` | `bash install.sh --uninstall --purge` |
 
 或手动：
 
@@ -75,7 +82,7 @@ WantedBy=multi-user.target
 sudo systemctl enable --now hiyori
 ```
 
-> 上面是最小可用的单元。`deploy.sh` 生成的那份**以 root 运行**（没有 `User=`），但带了
+> 上面是最小可用的单元。`install.sh` 生成的那份**以 root 运行**（没有 `User=`），但带了
 > `ProtectHome=read-only`、清空 capabilities、限制地址族等加固；要非 root 就按这里手写，
 > 仓库别放在 `/root` 下。
 

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # 日和 Hiyori 一键部署（Debian/Ubuntu LXC 或裸机，root 运行）。
 #
-#   bash deploy.sh
+#   bash install.sh                        安装 / 升级（先自动 git pull）
+#   bash install.sh --no-pull              不拉代码，用目录里现有的代码装
+#   bash install.sh --uninstall [--purge]  卸载服务；加 --purge 连 backend/.venv 一起删
 #
-# 做三件事：装 uv（自带独立 Python，不依赖系统 python）→ 建 .venv 装依赖 →
+# 做四件事：git pull 拉最新代码 → 装 uv（自带独立 Python，不依赖系统 python）→ 建 .venv 装依赖 →
 # 生成 systemd 服务并启动（uvicorn 同时托管 API + WebSocket + 前端静态页）。
 #
 # 幂等：任何一步失败会立刻停下并报错，修完重跑即可，不会留半成品。
@@ -17,12 +19,72 @@ PYVER=3.12
 # ---- 1. 定位项目（脚本就在项目根目录，自我定位，无需 cd 或传参）----
 APP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND="$APP/backend"
-[ -f "$BACKEND/main.py" ]          || { echo "❌ $BACKEND 下没有 main.py —— deploy.sh 必须放在 hiyori 项目根目录"; exit 1; }
+[ -f "$BACKEND/main.py" ]          || { echo "❌ $BACKEND 下没有 main.py —— install.sh 必须放在 hiyori 项目根目录"; exit 1; }
 [ -f "$BACKEND/requirements.txt" ] || { echo "❌ $BACKEND 下没有 requirements.txt"; exit 1; }
 [ -d "$APP/frontend" ]             || { echo "❌ $APP 下没有 frontend/ —— 后端启动时要托管它"; exit 1; }
 case "$APP" in *[[:space:]]*) echo "❌ 项目路径含空格（systemd ExecStart 不好处理）: $APP"; exit 1;; esac
 [ "$(id -u)" -eq 0 ]               || { echo "❌ 需要 root（要写 /etc/systemd/system 并安装依赖）"; exit 1; }
 echo "✔ 项目目录: $APP"
+
+# ---- 1.2 参数 ----
+NO_PULL=0; UNINSTALL=0; PURGE=0
+for a in "$@"; do
+  case "$a" in
+    --no-pull)   NO_PULL=1 ;;
+    --uninstall) UNINSTALL=1 ;;
+    --purge)     PURGE=1 ;;
+    *) echo "用法：bash install.sh [--no-pull]  |  bash install.sh --uninstall [--purge]"; exit 1 ;;
+  esac
+done
+[ "$PURGE" = 0 ] || [ "$UNINSTALL" = 1 ] || { echo "❌ --purge 要和 --uninstall 一起用"; exit 1; }
+
+# ---- 1.3 卸载：停掉并删除 systemd 服务；--purge 再删 backend/.venv（代码本身不删）----
+if [ "$UNINSTALL" = 1 ]; then
+  UNIT="/etc/systemd/system/${SVC}.service"
+  if [ -f "$UNIT" ]; then
+    # 指着别的目录的服务（另一份克隆装的）不归这一份管
+    WD="$(sed -n 's/^WorkingDirectory=//p' "$UNIT" | head -1)"
+    [ -z "$WD" ] || [ "$WD" = "$BACKEND" ] || { echo "❌ $UNIT 指着 $WD，不是这一份装的，没动"; exit 1; }
+    systemctl disable --now "$SVC" >/dev/null 2>&1 || true
+    rm -f "$UNIT"
+    systemctl daemon-reload
+    systemctl reset-failed "$SVC" >/dev/null 2>&1 || true
+    echo "✔ 已停止并删除服务 $SVC"
+  else
+    echo "✔ 没有 $UNIT，服务没装过（或已经卸载）"
+  fi
+  if [ "$PURGE" = 1 ]; then
+    rm -rf "$BACKEND/.venv"
+    echo "✔ 已删除 backend/.venv"
+  else
+    echo "   保留了 backend/.venv；连它一起删：bash install.sh --uninstall --purge"
+  fi
+  echo "   uv 和它下载的 Python 是整台机器共用的，没动（确定不要了：rm -rf ~/.local/bin/uv* ~/.local/share/uv）"
+  echo "   项目代码还在 $APP，不需要了直接删掉这个目录"
+  exit 0
+fi
+
+# ---- 1.4 拉最新代码（--no-pull 跳过；不是 git 仓库或没装 git 也跳过）----
+# 用仓库主人的身份跑 git：root 直接操作别人的仓库会被 git 拒绝（dubious ownership），
+# 硬绕过去又会在 .git 里留下 root 的文件，主人之后自己 git pull 就没权限了。
+# 拉到新提交就换新版 install.sh 从头跑，免得旧脚本装新代码。
+if [ "$NO_PULL" = 0 ] && [ -d "$APP/.git" ] && command -v git >/dev/null 2>&1; then
+  OWNER="$(stat -c %U "$APP")"
+  if [ "$OWNER" = root ]; then
+    g() { git -C "$APP" "$@"; }
+  else
+    OWNER_HOME="$(getent passwd "$OWNER" | cut -d: -f6)"
+    g() { runuser -u "$OWNER" -- env HOME="$OWNER_HOME" git -C "$APP" "$@"; }
+  fi
+  OLD="$(g rev-parse HEAD)"
+  g pull --ff-only -q || { echo "❌ git pull 失败（没联网、本地改过代码或和远端分叉了）。处理好再重跑；只想用现在的代码装：bash install.sh --no-pull"; exit 1; }
+  NEW="$(g rev-parse HEAD)"
+  if [ "$OLD" != "$NEW" ]; then
+    echo "✔ 代码已更新 ${OLD:0:7} → ${NEW:0:7}，用新版 install.sh 重新开始"
+    exec bash "$APP/install.sh" --no-pull
+  fi
+  echo "✔ 代码已是最新（${NEW:0:7}）"
+fi
 
 # ---- 1.5 端口（只问一次，回车用默认；前端由后端同端口托管，无需第二个端口）----
 # 非交互运行（管道/CI）不问，直接用默认；也可 PORT=xxxx bash deploy.sh 预设跳过询问。
@@ -125,7 +187,7 @@ if systemctl is-active --quiet "$SVC" && health_ok; then
   echo "   访问 /api/demo/quake 看完后改回 False（该接口无鉴权，开着谁都能触发假警报）。"
   echo
   echo "   日志: journalctl -u ${SVC} -f     重启: systemctl restart ${SVC}"
-  echo "   升级: git pull && bash deploy.sh"
+  echo "   升级: bash install.sh（会自动 git pull）     卸载: bash install.sh --uninstall"
 else
   echo "❌ 启动失败或端口 ${PORT} 无应答（端口被占用？看下面日志）："
   journalctl -u "$SVC" -n 30 --no-pager
