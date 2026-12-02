@@ -662,11 +662,12 @@ async def security_and_cache_headers(request, call_next):
 @app.get("/api/config", tags=["meta"], summary="Boot-time defaults")
 async def api_config():
     """The defaults the frontend boots with: UI `language`, `city`, `aiSource`, the
-    earthquake full-screen `minScale` (each tablet may override these locally), and
-    `recentCount` so the 🗾 browse list caps at the same length the backend keeps."""
+    earthquake full-screen `minScale`, the top-bar `customLink` (each tablet may
+    override these locally), and `recentCount` so the 🗾 browse list caps at the
+    same length the backend keeps."""
     return {"language": config.DEFAULT_LANGUAGE, "city": config.DEFAULT_CITY,
             "aiSource": config.DEFAULT_AI_SOURCE, "minScale": config.EARTHQUAKE_MIN_SCALE,
-            "recentCount": config.EARTHQUAKE_RECENT_COUNT}
+            "recentCount": config.EARTHQUAKE_RECENT_COUNT, "customLink": config.CUSTOM_LINK}
 
 
 @app.get("/api/health", tags=["ops"], summary="Upstream liveness")

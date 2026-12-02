@@ -34,7 +34,7 @@ def get(client, url, **kw):
 # --------------------------------------------------------------------------
 def test_config_exposes_every_boot_default(client):
     body = get(client, "/api/config").json()
-    assert set(body) == {"language", "city", "aiSource", "minScale", "recentCount"}
+    assert set(body) == {"language", "city", "aiSource", "minScale", "recentCount", "customLink"}
     assert body["city"] == config.DEFAULT_CITY
     assert body["recentCount"] == config.EARTHQUAKE_RECENT_COUNT
 

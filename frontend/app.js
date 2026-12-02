@@ -129,8 +129,13 @@ function validLink(s) {
     return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
   } catch (_) { return ""; }
 }
-let customLink = validLink(localStorage.getItem("customLink") || "");
+// this device's own link wins; empty → the backend default (/api/config customLink)
+let localLink = validLink(localStorage.getItem("customLink") || "");
+let defaultLink = "";
+let customLink = localLink;
 function applyCustomLink() {
+  customLink = localLink || defaultLink;
+  linkInput.placeholder = defaultLink || "http://…";
   const btn = document.getElementById("link-btn");
   const ico = document.getElementById("link-ico");
   btn.classList.toggle("hidden", !customLink);
@@ -159,12 +164,12 @@ function closeLink() {
   document.getElementById("link-frame").src = "about:blank";   // unload it: no background polling
 }
 const linkInput = document.getElementById("link-input");
-linkInput.value = customLink;
+linkInput.value = localLink;
 linkInput.addEventListener("input", () => { linkInput.classList.remove("invalid"); armSettingsIdle(); });
 linkInput.addEventListener("change", () => {
   const raw = linkInput.value.trim(), url = validLink(raw);
   if (raw && !url) { linkInput.classList.add("invalid"); return; }   // not saved
-  customLink = url;
+  localLink = url;
   if (url) localStorage.setItem("customLink", url); else localStorage.removeItem("customLink");
   linkInput.value = url;
   applyCustomLink();
@@ -258,6 +263,8 @@ async function init() {
   if (!aiSrc) aiSrc = cfg.aiSource || "cn";
   if (!minScale) minScale = cfg.minScale || 30;
   if (cfg.recentCount > 0) recentCount = cfg.recentCount;
+  defaultLink = validLink(cfg.customLink || "");
+  applyCustomLink();
   cities = Array.isArray(cityList) ? cityList : [];
   aiSources = Array.isArray(aiList) ? aiList : [];
 

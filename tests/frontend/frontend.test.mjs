@@ -477,6 +477,32 @@ test("the custom link: set in settings, shows a top-bar button, frames the page"
   assert.ok(z("#link-overlay") < z("#quake-overlay"), "the link overlay must sit below the quake overlay");
 });
 
+test("the custom link falls back to the backend default; a device's own link wins", async (t) => {
+  const cfg = { ...API["/api/config"], customLink: "http://home.lan:8080/panel" };
+  const { w, $ } = boot(t, { api: { "/api/config": cfg }, setup: (w2) => w2.localStorage.clear() });
+  await settle();
+  assert.ok(!$("link-btn").classList.contains("hidden"), "the backend default did not show the button");
+  assert.equal($("link-ico").getAttribute("src"), "http://home.lan:8080/favicon.ico");
+  assert.equal($("link-input").value, "");
+  assert.equal($("link-input").placeholder, "http://home.lan:8080/panel");
+  const set = (v) => { $("link-input").value = v; $("link-input").dispatchEvent(new w.Event("change")); };
+  set("https://other.example/");
+  $("link-btn").click();
+  assert.equal($("link-frame").getAttribute("src"), "https://other.example/");
+  $("link-close").click();
+  set("");                                           // cleared → back to the default, not hidden
+  assert.ok(!$("link-btn").classList.contains("hidden"));
+  $("link-btn").click();
+  assert.equal($("link-frame").getAttribute("src"), "http://home.lan:8080/panel");
+});
+
+test("a non-http backend default is ignored", async (t) => {
+  const cfg = { ...API["/api/config"], customLink: "javascript:alert(1)" };
+  const { $ } = boot(t, { api: { "/api/config": cfg }, setup: (w2) => w2.localStorage.clear() });
+  await settle();
+  assert.ok($("link-btn").classList.contains("hidden"));
+});
+
 test("a NERV item flagged for the banner shows it, and it ages out", async (t) => {
   const now = Math.floor(Date.now() / 1000);
   const japan = [

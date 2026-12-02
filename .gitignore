@@ -10,6 +10,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+backend/config_local.py
 
 # --- Test deps (jsdom is test-only; the dashboard itself ships zero deps) ---
 node_modules/

@@ -135,6 +135,11 @@ MAX_WS_CLIENTS = 32
 
 # --- UI ---------------------------------------------------------------------
 DEFAULT_LANGUAGE = "ja"   # ja / zh / en (UI chrome only; content stays in its source language). Each device can override.
+# Default for the top-bar 🔗 button: an http(s) page shown full screen in a frame
+# (e.g. a home-control panel on the LAN). "" = no button. A device that sets its
+# own link in Settings uses that instead; clearing it there falls back to this.
+# A LAN address belongs in config_local.py (see the end of this file), not here.
+CUSTOM_LINK = ""
 
 # --- Demo -------------------------------------------------------------------
 # When True, /api/demo/quake and /api/demo/eew inject a sample event so you can
@@ -201,3 +206,12 @@ HOLIDAY_REFRESH = 43200   # 12 hours
 # --- Refresh intervals (seconds) --------------------------------------------
 WEATHER_REFRESH = 600
 NEWS_REFRESH = 300
+
+# --- Per-deployment overrides -------------------------------------------------
+# Optional backend/config_local.py (git-ignored): plain `NAME = value` lines that
+# replace any setting above on this one server — e.g. CUSTOM_LINK pointing at a
+# LAN page — so local values never land in the repo and `git pull` stays clean.
+try:
+    from config_local import *  # noqa: F401,F403
+except ImportError:
+    pass
