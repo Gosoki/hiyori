@@ -95,12 +95,14 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   gap: var(--gap);
   padding: 0 clamp(2px, 0.5vmin, 8px);
 }
-.brand { font-size: var(--fs-lg); font-weight: 700; }
+.brand { font-size: var(--fs-lg); font-weight: 700; flex: 1 1 0; min-width: 0; }
 #city { cursor: pointer; }
 #city:hover { color: var(--accent); }
 .clock { text-align: center; line-height: 1.05; }
 #time { font-size: var(--fs-xl); font-weight: 700; letter-spacing: 1px; font-variant-numeric: tabular-nums; cursor: pointer; }
-.topbar-actions { display: flex; align-items: center; gap: var(--gap); }
+/* equal-width side columns keep the clock dead centre; the 🔗 button then floats
+   in the middle of the gap between the clock and 🗾 */
+.topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--gap); flex: 1 1 0; min-width: 0; }
 #quake-toggle {
   background: none; border: none; color: var(--text-dim);
   font-size: var(--fs-lg); cursor: pointer; line-height: 1; padding: 0.4vmin;
@@ -109,7 +111,7 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 #quake-toggle.active { color: var(--accent); }
 #link-btn {
   background: none; border: none; cursor: pointer; line-height: 1; padding: 0.4vmin;
-  font-size: var(--fs-lg); display: flex; align-items: center;
+  font-size: var(--fs-lg); display: flex; align-items: center; margin-inline: auto;
 }
 #link-btn img { width: 1em; height: 1em; object-fit: contain; }
 #weather { cursor: pointer; }   /* the whole panel opens the rain radar */
