@@ -115,7 +115,7 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   font-size: var(--fs-top); display: flex; align-items: center; margin-inline: auto;
 }
 #link-btn img { width: 1em; height: 1em; object-fit: contain; }
-#weather { cursor: pointer; }   /* the whole panel opens the rain radar */
+#today { cursor: pointer; }   /* the today card opens the rain radar */
 /* Live quake feed degraded: a dot on the 🗾 button, since every other symptom of a
    dead upstream is invisible (the dashboard just keeps showing its last-good data).
    Amber = running on the JMA polling fallback (地震情報 only, no EEW); red = no
@@ -300,7 +300,8 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 /* Mirrors the weather panel: bordered outer panels holding bg-card inner cells.
    Left panel = 為替 + 祝日 (two stacked cells); right panel = 新番 grid. Both
    panels stretch to the same height so neither leaves a dead gap. */
-#bottombar { display: grid; grid-template-columns: clamp(160px, 22%, 300px) minmax(0, 1fr); gap: var(--gap); min-width: 0; align-items: stretch; }
+#bottombar { display: grid; grid-template-columns: minmax(clamp(160px, 22%, 300px), max-content) minmax(0, 1fr);   /* left: 22%, wider only if 為替/祝日 would clip (portrait) */
+  gap: var(--gap); min-width: 0; align-items: stretch; }
 .info-panel {
   background: var(--bg-panel);
   border: 1px solid var(--border);

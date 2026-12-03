@@ -231,7 +231,7 @@ document.getElementById("city").onkeydown = (e) => {
 document.getElementById("settings-close").onclick = closeSettings;
 document.getElementById("quake-toggle").onclick = toggleQuakeLayout;
 document.getElementById("quake-close").onclick = closeQuake;
-document.getElementById("weather").onclick = openRadar;   // tap anywhere on the weather panel
+document.getElementById("today").onclick = openRadar;   // only the today card: the rest of the panel is too easy to brush
 document.getElementById("radar-close").onclick = closeRadar;
 document.getElementById("link-btn").onclick = openLink;
 document.getElementById("link-close").onclick = closeLink;

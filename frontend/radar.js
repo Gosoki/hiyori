@@ -1,6 +1,6 @@
 "use strict";
 
-// 雨雲レーダー (tap the weather panel): a full-screen loop of the past hour of observed rain into the
+// 雨雲レーダー (tap the today card): a full-screen loop of the past hour of observed rain into the
 // forecast (JMA ナウキャスト, then 降水短時間予報) over a dark base map, centred on
 // this tablet's city. The backend picks the frames (/api/radar/frames) and stitches
 // the tiles into one image per frame, so the page stays same-origin under the CSP

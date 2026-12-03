@@ -113,6 +113,88 @@ def test_parse_survives_a_non_numeric_temperature():
 
 
 # --------------------------------------------------------------------------
+# Today's low: AMeDAS observation, never the forecast's placeholder
+# --------------------------------------------------------------------------
+def test_todays_forecast_slot_is_not_a_low(cfg):
+    """JMA's 11:00 issue, verbatim (2026-12-01): today's two slots are both the high.
+    Taking min() of them put "20° / 20°" on the card all day."""
+    data = [{"timeSeries": [
+        {"areas": [{"area": {"code": cfg["class10_code"]}, "weatherCodes": ["100"], "weathers": ["晴れ"]}]},
+        {"areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["0"]}], "timeDefines": ["2026-12-01T12:00"]},
+        {"timeDefines": ["2026-12-01T09:00", "2026-12-01T00:00", "2026-12-02T00:00", "2026-12-02T09:00"],
+         "areas": [{"area": {"name": "東京", "code": "44132"}, "temps": ["20", "20", "8", "17"]}]},
+    ]}]
+    out = W._parse(data, cfg, today="2026-12-01")
+    assert (out["today"]["tempMax"], out["today"]["tempMin"]) == (20, None)
+    assert W._station_code(data, cfg) == "44132"
+    assert W._shortterm_temps(data[0]["timeSeries"], cfg)["2026-12-02"] == (17, 8), "tomorrow's real low lost"
+
+
+def test_station_code_comes_from_the_forecast_itself(jma_tokyo, cfg):
+    assert W._station_code(jma_tokyo, cfg) == "44132"
+    assert W._station_code([{"timeSeries": []}], cfg) is None
+
+
+def _amedas(latest, point=None, fail=False):
+    """A fake httpx client serving latest_time.txt and one station file."""
+    import httpx
+
+    class Resp:
+        def __init__(self, text="", payload=None):
+            self.text, self._payload = text, payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        def __init__(self):
+            self.asked = []
+
+        async def get(self, url, **kw):
+            self.asked.append(url)
+            if fail:
+                raise httpx.ConnectTimeout("down")
+            return Resp(text=latest) if url.endswith("latest_time.txt") else Resp(payload=point)
+
+    return Client()
+
+
+def _now(h, m):
+    return datetime.datetime.now(W.JST).replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+@pytest.mark.parametrize("raw,expect", [(5.2, 5), (5.5, 6), (-2.5, -2), (-0.4, 0)])
+def test_observed_min_reads_the_newest_slot(raw, expect):
+    import asyncio
+    t = _now(15, 50)
+    c = _amedas(t.isoformat(), {f"{t:%Y%m%d}154000": {"minTemp": [99.0, 0]},
+                                f"{t:%Y%m%d}155000": {"temp": [17.1, 0], "minTemp": [raw, 0]}})
+    assert asyncio.run(W._observed_min(c, "44132")) == expect
+    assert c.asked[-1].endswith(f"/point/44132/{t:%Y%m%d}_15.json"), "wrong 3-hour file"
+
+
+def test_observed_min_gives_up_quietly():
+    import asyncio
+    t = _now(15, 50)
+    run = lambda c, code="44132": asyncio.run(W._observed_min(c, code))
+    assert run(_amedas(t.isoformat(), fail=True)) is None, "an outage must not fail the forecast"
+    assert run(_amedas(t.isoformat(), {})) is None, "slot missing"
+    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"temp": [17.1, 0]}})) is None, "no minTemp"
+    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"minTemp": [None, 5]}})) is None, "missing value"
+    assert run(_amedas("garbage")) is None
+    assert run(_amedas(t.isoformat()), None) is None, "no station"
+    # the 00:00 slot still holds yesterday's low (JMA's day ends at 24:00), and a
+    # stale latest_time from yesterday is no reading for today
+    midnight = _now(0, 0)
+    assert run(_amedas(midnight.isoformat(), {f"{midnight:%Y%m%d}000000": {"minTemp": [3.0, 0]}})) is None
+    y = t - datetime.timedelta(days=1)
+    assert run(_amedas(y.isoformat(), {f"{y:%Y%m%d%H%M}00": {"minTemp": [3.0, 0]}})) is None
+
+
+# --------------------------------------------------------------------------
 # Today's high/low memo
 # --------------------------------------------------------------------------
 def test_memo_keeps_todays_temps_after_jma_drops_them(cfg):

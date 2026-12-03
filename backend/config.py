@@ -58,7 +58,8 @@ AI_SOURCES = [
 ]
 DEFAULT_AI_SOURCE = "cn"   # id from AI_SOURCES; each device can override in Settings
 
-NEWS_MAX_PER_CATEGORY = 12   # max headlines kept per column (alerts + Google News share this cap)
+NEWS_MAX_PER_CATEGORY = 15   # max headlines kept per column (alerts + Google News share this cap);
+                             # more room in portrait — the frontend hides what does not fit
 
 # --- Severe real-time alerts (特務機関NERV / @UN_NERV; aggregates JMA + Jアラート) -
 # NERV also posts every prefecture's routine advisory, so we keep only titles that

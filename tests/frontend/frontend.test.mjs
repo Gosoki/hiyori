@@ -653,13 +653,18 @@ function spyRadarTimers(w) {
 const radarRain = (w) => [...w.document.querySelectorAll("#radar-map .radar-rain")];
 const shownRain = (w) => radarRain(w).filter((l) => l.classList.contains("on"));
 
-test("tapping the weather panel opens the radar: one base image, one rain image per frame, city at the centre", async (t) => {
+test("tapping the today card opens the radar: one base image, one rain image per frame, city at the centre", async (t) => {
   const { w, $, txt, errs } = boot(t);
   await settle();
   const asked = [];
   const orig = w.fetch;
   w.fetch = (u, o) => { asked.push(String(u)); return orig(u, o); };
-  $("weather").click();
+  // the weekly/hourly strips sit right under a passing hand: they must not open it
+  for (const id of ["weekly", "hourly", "weather"]) $(id).click();
+  await settle();
+  assert.ok($("radar-overlay").classList.contains("hidden"), "a brush outside the today card opened the radar");
+  assert.ok(!asked.some((u) => u.includes("/api/radar/")), "a brush outside the today card fetched the radar");
+  $("today").click();
   await settle();
   assert.deepEqual(errs, []);
   assert.ok(!$("radar-overlay").classList.contains("hidden"));
@@ -739,7 +744,7 @@ test("closing the radar stops the loop and frees every layer", async (t) => {
   const { w, $, ev } = boot(t);
   await settle();
   const spy = spyRadarTimers(w);
-  $("weather").click();
+  $("today").click();
   await settle();
   assert.deepEqual(spy.idle, [5 * 60 * 1000], "a wall tablet must return to the dashboard by itself");
   $("radar-close").click();
@@ -749,7 +754,7 @@ test("closing the radar stops the loop and frees every layer", async (t) => {
   assert.equal(ev("radarTimer"), null);
   assert.equal(ev("radarIdleTimer"), null);
   // a response that lands after the close must not resurrect anything
-  $("weather").click();
+  $("today").click();
   ev("closeRadar()");
   await settle();
   assert.ok($("radar-overlay").classList.contains("hidden"));
