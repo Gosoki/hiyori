@@ -557,13 +557,28 @@ def test_base_view_is_a_dark_jpeg(client, upstream):
     assert all("cyberjapandata.gsi.go.jp/xyz/pale/8/" in u for u in upstream["calls"])
 
 
-def test_a_missing_tile_is_blank_not_an_error(client, upstream):
-    """JMA publishes no 降水短時間予報 tile wholly outside its domain (far-offshore
-    sea): that 404 is "no rain here", not a failed frame. A missing base tile is blank map."""
-    upstream["answers"] = {u: (404, b"") for u in (
-        radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y)), radar.base_tile_url(Z, str(X), str(Y)))}
-    assert get(client, f"{VIEW}/{LAYER}.png").status_code == 200
+def test_a_missing_base_tile_is_blank_map_but_a_missing_rain_tile_is_a_frame_not_out_yet(client, upstream):
+    """GSI has no 淡色地図 tile for open sea: blank map. JMA, though, serves every tile
+    of a published frame over Japan (a 200, transparent when dry — measured over the
+    whole of JAPAN_BBOX at z8 and QUAKE_BOX at z6), so a rain 404 means the frame is
+    still filling in: an image made from it would sit in both caches as "dry" for a day."""
+    rain = radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y))
+    upstream["answers"] = {rain: (404, b""), radar.base_tile_url(Z, str(X), str(Y)): (404, b"")}
     assert get(client, f"{VIEW}/base.jpg").status_code == 200
+    r = get(client, f"{VIEW}/{LAYER}.png")
+    assert r.status_code == 502 and r.headers["cache-control"] == "no-cache"
+    assert not [k for k in radar.images.entries if k.startswith("rain/")], "a half-published frame was kept"
+    radar.cache.clear()                                   # the tile's 404 is only remembered briefly
+    del upstream["answers"][rain]
+    assert get(client, f"{VIEW}/{LAYER}.png").status_code == 200, "the frame, once out, must show"
+
+
+def test_an_outsized_tile_is_refused_before_it_is_decoded(client, upstream):
+    """A 20000×20000 PNG compresses to a few hundred KB and decodes to 1.6 GB."""
+    buf = io.BytesIO()
+    Image.new("RGBA", (512, 512)).save(buf, "PNG")
+    upstream["answers"][radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y))] = (200, buf.getvalue())
+    assert get(client, f"{VIEW}/{LAYER}.png").status_code == 502
 
 
 @pytest.mark.parametrize("answer", [httpx.ConnectError("down"), ValueError("tile larger than MAX_BODY"),

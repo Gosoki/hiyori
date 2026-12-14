@@ -435,7 +435,10 @@ def test_a_held_session_counts_and_the_flaps_after_it_stay_quiet(monkeypatch, ca
     with caplog.at_level(logging.WARNING, logger="hiyori.earthquake"):
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(svc.run())
-    assert svc.offline_for() >= 19 * 5 - 1, "offline_for should run from the end of the held session"
+    # down since t=1120 (the held session's end), 20 retries of 5 s → 100 s — not
+    # 220 s from when it opened: that read a day-long session's drop as a day down
+    # and armed the JMA fallback (and the 🗾 amber dot) a minute after any blip
+    assert svc.offline_for() == 100, "offline_for should run from the end of the held session"
     assert sum("lost" in r.message for r in caplog.records) == 1
     assert not any("reconnected" in r.message for r in caplog.records), "a flap was logged as a recovery"
 
@@ -558,6 +561,45 @@ def test_a_wolfx_cancel_always_goes_out(p2p_eews):
     asyncio.run(svc.handle_wolfx(wolfx(2, isCancel=True, isWarn=True), 180))
     assert [(e["source"], e["cancelled"]) for e in seen] == [("p2p", False), ("wolfx", True)]
     assert svc.active() is None
+
+
+def test_nothing_of_a_cancelled_eew_goes_out_again(p2p_eews):
+    """JMA issues nothing after a 取消報: the slower source's late copy of the
+    retracted 警報 must not put the false alarm back on every screen."""
+    warn = dict(isWarn=True, MaxIntensity="5弱")
+    svc, seen = make_service()
+    asyncio.run(svc.handle_wolfx(wolfx(1, **warn), 180))
+    asyncio.run(svc.handle_wolfx(wolfx(2, isCancel=True), 180))      # Wolfx marks its cancel 予報
+    asyncio.run(svc._handle(p2p_warning(p2p_eews, 1)))               # P2P's 第1報 arrives late
+    asyncio.run(svc.handle_wolfx(wolfx(3, **warn), 180))
+    asyncio.run(svc.handle_wolfx(wolfx(3), 180))
+    asyncio.run(svc.handle_wolfx(wolfx(2, isCancel=True), 180))      # a cancel still always goes out
+    assert [(e["source"], e["bulletin"], e["cancelled"]) for e in seen] == [
+        ("wolfx", "1警報", False), ("wolfx", "2予報", True), ("wolfx", "2予報", True)]
+    assert svc.active() is None
+
+
+def test_a_forecast_never_takes_the_snapshot_from_a_warning(p2p_eews):
+    """What a reconnecting tablet is handed must match what the live ones show:
+    a 予報 never covers another quake's 警報 (quake.js), whatever their 震度."""
+    svc, seen = make_service()
+    asyncio.run(svc._handle(p2p_warning(p2p_eews, 1)))
+    asyncio.run(svc.handle_wolfx(wolfx(1, EventID="20261118999999", MaxIntensity="7"), 180))
+    assert len(seen) == 2, "the 予報 still goes out live"
+    assert svc.active()["id"] == "20261118183714", "the 予報 replaced the 警報 in the snapshot"
+
+    svc, _ = make_service()
+    asyncio.run(svc.handle_wolfx(wolfx(1, EventID="20261118999999", MaxIntensity="7"), 180))
+    asyncio.run(svc._handle(p2p_warning(p2p_eews, 1)))
+    assert svc.active()["id"] == "20261118183714", "a 警報 must replace another quake's 予報"
+
+    # the 震度速報 that follows a 警報 is a different screen (kind "quake"), and it
+    # still replaces the 警報 as before: only a 予報 is held back
+    svc, _ = make_service()
+    asyncio.run(svc._handle(p2p_warning(p2p_eews, 1)))
+    s = svc.active()["maxScale"]
+    asyncio.run(svc._handle(json.dumps(_q551("2026/11/18 18:37:00", max(s, 10), "ScalePrompt"))))
+    assert svc.active()["kind"] == "quake", "the 震度速報 after a 警報 was held back"
 
 
 def test_wolfx_never_raises_on_mutated_frames():

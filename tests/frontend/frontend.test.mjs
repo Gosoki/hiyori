@@ -54,7 +54,7 @@ const API = {
     japan: [{ title: "主要ニュース", link: "b", source: "産経" }],
   },
   "/api/fx": { base: "CNY", quote: "JPY", rate: 23.334, baseLabel: "元", quoteLabel: "円" },
-  "/api/anime": [{ time: "21:00", title: "テスト番組" }, { time: "26:00", title: "深夜番組" }],
+  "/api/anime": [{ time: "25:00", title: "テスト番組" }, { time: "26:00", title: "深夜番組" }],   // late night: never "aired" whenever the suite runs
   "/api/holiday": [{ date: "2099-08-11", name: "山の日" }],
   "/api/earthquake/recent": [],
   "/api/earthquake/current": {},
@@ -162,6 +162,19 @@ test("today card falls back to hourly only when JMA has no high/low", async (t) 
 });
 
 // ---------------------------------------------------------------------- XSS
+test("the anime panel lists only what is still to come (or on air)", async (t) => {
+  const { ev, txt } = boot(t);
+  await settle();
+  const list = [["00:30", "番組A"], ["09:15", "番組B"], ["11:40", "番組C"], ["12:20", "番組D"],
+                ["23:00", "番組E"], ["25:35", "番組F"]].map(([time, title]) => ({ time, title }));
+  ev(`jstMinutes = () => 12 * 60 + 5; renderAnime(${JSON.stringify(list)})`);   // 12:05 JST
+  const shown = txt("anime-body");
+  for (const s of ["番組A", "番組B"]) assert.ok(!shown.includes(s), `${s} already aired, yet listed`);
+  for (const s of ["番組C", "番組D", "番組E", "番組F"]) assert.ok(shown.includes(s), `${s} is missing`);
+  ev(`jstMinutes = () => 23 * 60 + 59; renderAnime(${JSON.stringify(list)})`);  // late: only past-midnight left
+  assert.ok(txt("anime-body").includes("番組F") && !txt("anime-body").includes("番組D"));
+});
+
 test("hostile upstream strings render as text, never as markup", async (t) => {
   const { w, ev, txt } = boot(t);
   await settle();
@@ -169,7 +182,7 @@ test("hostile upstream strings render as text, never as markup", async (t) => {
   const J = JSON.stringify(EVIL);
   ev(`renderWeather({city:${J},today:{icon:"x",text:${J},pop:5,tempMax:1,tempMin:0},weekly:[{date:"2026-08-06",icon:"x",tempMax:1,tempMin:2,pop:3}]})`);
   ev(`renderHoliday([{date:"2099-01-01",name:${J}}])`);
-  ev(`lastAnime=[{time:"01:00",title:${J}}]; renderAnime(lastAnime)`);
+  ev(`lastAnime=[{time:"29:00",title:${J}}]; renderAnime(lastAnime)`);
   ev(`fillNewsList("news-ai",[{title:${J},source:${J},link:"x"}],"ja")`);
   ev(`renderHourly([{hour:1,temp:1,icon:"x",text:"y",precip:${J}}])`);
   assert.equal(w.document.querySelectorAll("img:not(#link-ico), iframe:not(#link-frame), [onerror]").length, 0, "markup was injected");
@@ -475,6 +488,21 @@ test("the custom link: set in settings, shows a top-bar button, frames the page"
   const css = fs.readFileSync(path.join(FE, "style.css"), "utf8");
   const z = (sel) => Number((css.match(new RegExp(sel.replace(/[#.]/g, "\\$&") + "\\s*\\{[^}]*z-index:\\s*(\\d+)")) || [])[1]);
   assert.ok(z("#link-overlay") < z("#quake-overlay"), "the link overlay must sit below the quake overlay");
+
+  // the framed page must not be able to take the tablet away from the dashboard
+  // (no back button on a wall: a top-navigation would end every quake takeover),
+  // but its confirm() dialogs must still work — the 12347 panel guards two buttons with them
+  const sandbox = $("link-frame").getAttribute("sandbox").split(/\s+/);
+  assert.ok(sandbox.includes("allow-modals") && sandbox.includes("allow-scripts"));
+  assert.ok(!sandbox.some((f) => /top-navigation|popups/.test(f)), `sandbox lets the page escape: ${sandbox}`);
+
+  // a quake takeover closes it: nothing keeps running under the hold
+  set("http://10.0.0.190:12347/home");
+  $("link-btn").click();
+  ev(`handleQuake(${JSON.stringify(quake())})`);
+  assert.ok(!$("quake-overlay").classList.contains("hidden"));
+  assert.ok($("link-overlay").classList.contains("hidden"), "the link page stayed open under the takeover");
+  assert.equal($("link-frame").getAttribute("src"), "about:blank");
 });
 
 test("the custom link falls back to the backend default; a device's own link wins", async (t) => {

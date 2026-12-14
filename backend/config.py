@@ -214,5 +214,6 @@ NEWS_REFRESH = 300
 # LAN page — so local values never land in the repo and `git pull` stays clean.
 try:
     from config_local import *  # noqa: F401,F403
-except ImportError:
-    pass
+except ModuleNotFoundError as e:
+    if e.name != "config_local":
+        raise                       # a broken import INSIDE config_local.py: say so, don't drop every override

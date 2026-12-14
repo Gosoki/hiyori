@@ -26,6 +26,19 @@ import websockets
 log = logging.getLogger("hiyori.earthquake")
 P2P_HISTORY_URL = "https://api.p2pquake.net/v2/history"
 _JST = datetime.timezone(datetime.timedelta(hours=9))
+_EEW_CLOSED = 1 << 30     # _eew_seen serials of a cancelled EEW: every later report of it is stale
+
+
+def _is_warning(ev):
+    """An EEW 警報 (P2P's carry no `warn`: they are all 警報) — quake.js isWarning()."""
+    return ev.get("kind") == "eew" and ev.get("warn") is not False
+
+
+def _is_forecast(ev):
+    """An EEW 予報 (only Wolfx sends them)."""
+    return ev.get("kind") == "eew" and ev.get("warn") is False
+
+
 _startup = time.time()   # so offline_for() is meaningful before the first connect
 
 # JMA 震度 (shindo) scale code -> label
@@ -313,8 +326,10 @@ class EarthquakeService:
     def offline_for(self):
         """Seconds the live feed has been down, 0 while connected.
 
-        Measured from the last *successful connection*, not the last quake: Japan
-        can be quiet for hours, so silence alone proves nothing.
+        Measured from when the last session that held *ended*, not from the last
+        quake (Japan can be quiet for hours, so silence alone proves nothing) and
+        not from when that session began (a day-long session that drops has been
+        down for seconds, not a day).
         """
         if self.connected:
             return 0.0
@@ -382,7 +397,7 @@ class EarthquakeService:
             held = bool(opened) and (_now() - opened >= self.HELD_AFTER or self.last_message >= opened)
             if held:
                 self._mark_recovered(opened)       # held but dropped before the timer fired: still a recovery
-                self.connected_since = opened      # only a session that held counts as "last time it was up"
+                self.connected_since = _now()      # only a session that held counts as "last time it was up"
             self.reconnects += 1
             if held and not self._announced_loss:
                 # Only the transition, so a long outage (or a flapping server)
@@ -462,12 +477,16 @@ class EarthquakeService:
 
     def _note_eew(self, event):
         """Per EEW event: the highest serial published, and the highest 警報 serial
-        (P2P's are all 警報) — the gate handle_wolfx() applies."""
+        (P2P's are all 警報) — the gate handle_wolfx() applies. A cancellation closes
+        the event for good: JMA issues nothing after a 取消報, so a late copy of an
+        earlier 警報 from the slower source must not put the retracted alarm back up."""
         eid, serial = event.get("id"), _serial(event.get("bulletin"))
-        if not eid or serial < 0:
+        if not eid or (serial < 0 and not event.get("cancelled")):
             return
         top, top_warn = self._eew_seen.pop(eid, (-1, -1))
-        if event.get("warn") is not False:
+        if event.get("cancelled"):
+            top = top_warn = _EEW_CLOSED
+        elif event.get("warn") is not False:
             top_warn = max(top_warn, serial)
         self._eew_seen[eid] = (max(top, serial), top_warn)
         while len(self._eew_seen) > 64:           # oldest first; hours of quakes
@@ -529,6 +548,12 @@ class EarthquakeService:
             new_s = -1
         if _event_base(prev) == _event_base(event):
             return new_s >= 0
+        # as on screen (quake.js): a 予報 never covers another quake's 警報, and a 警報
+        # always covers a 予報. Only EEW against EEW: a 地震情報 is judged by 震度 as before.
+        if _is_forecast(event) and _is_warning(prev):
+            return False
+        if _is_warning(event) and _is_forecast(prev):
+            return True
         try:
             old_s = int(prev.get("maxScale", -1))
         except (TypeError, ValueError):

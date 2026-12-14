@@ -10,7 +10,7 @@
 - 后端跑在 Linux 内网机器，聚合数据并推送地震警报。
 - 平板（Windows）只需用浏览器全屏打开一个网址，**零框架、无额外性能开销**。
 - 数据源全部免费、无需 API key：
-  - 天气：気象庁 (JMA) 今日/週間预报 + met.no (yr.no) 当天逐小时;今日最低取 AMeDAS 当天实测(JMA 预报不含今日最低) — 点左上角地区名可切换城市(内置 12 个日本主要城市,默认東京)
+  - 天气：気象庁 (JMA) 今日/週間预报 + met.no (yr.no) 当天逐小时;今日最低取 AMeDAS 当天实测(JMA 预报不含今日最低),今日最高取预报与实测较大者 — 点左上角地区名可切换城市(内置 12 个日本主要城市,默认東京)
   - 地震：P2P地震情報 (WebSocket) — 地震情報(551) + 緊急地震速報 EEW(556,P2P 只转「警報」);
     **緊急地震速報另接 Wolfx (WebSocket)**:补上 P2P 没有的「予報」,震度 3〜4 的地震也能在震度速报(约 90 秒)之前占屏;
     「警報」两边哪边先到用哪边,且优先于「予報」(予報 不会盖住 警報);系统自动弹出的地震画面(预警和地震情报)都带一圈黄黑警戒线边框,手动 🗾 浏览不带;
@@ -19,7 +19,7 @@
   - 主要ニュース：Google ニュース トップ(按跨媒体报道量排序 → 重大事件优先),置顶 **NERV 严重灾害警报**(特別警報/津波/緊急地震速報/噴火/Jアラート,緊急地震速報 只置顶「警報」帖,最多 3 条,红色高亮,平时不显示;每 60 秒轮询、变化即推送到平板;其中 津波警報/特別警報/Jアラート 还会在**页面顶部拉出一条红色横幅**,3 小时内有效)
   - AI・テック：每台设备可在设置里切换 **中文**(量子位 + Solidot)/ **日本語**(ITmedia AI+)/ **Global**(Hacker News)
   - 汇率：open.er-api.com(底部小卡片,双向显示,保留小数;结果整数部分不足 1 时基数 ×10,如 `100円=4.201元`)
-  - 新番：AniList,挂了自动切 Jikan (MyAnimeList)(底部小卡片,广播日 00:00→次日 06:00 的 TV 放送,时间序,3×3 网格,傍晚 18 点后剔除已播)
+  - 新番：AniList,挂了自动切 Jikan (MyAnimeList)(底部小卡片,广播日 00:00→次日 06:00 的 TV 放送,时间序,3×3 网格,只列还没播和开播 30 分钟内的)
   - 节日：holidays-jp(底部独立"节日"栏,"N 天后 <假日名·红>",天数在前、窄屏只截假日名,天数客户端实时算)
   - 雨云雷达：気象庁 高解像度降水ナウキャスト(过去 1 小时实况 + 未来 1 小时预测,30 分钟一帧)接 降水短時間予報(之后逐小时,到 6 小时),
     底图为地理院タイル 淡色地図(反色成暗色)。点天气面板里的当天天气卡片打开全屏动画(一周、逐时预报不响应,防误触),以本机所选城市为中心循环播放,5 分钟后自动关闭回到面板;
@@ -168,7 +168,7 @@ chrome.exe --kiosk --app=http://<linux机器IP>:12345 --user-data-dir=C:\hiyori-
 | `GET /api/config` | 前端启动默认值:语言 / 城市 / AI 源 / 地震全屏阈值 / 🗾 列表条数 |
 | `GET /api/cities` | 可选城市列表 `[{id,name}]` |
 | `GET /api/ai-sources` | 可选 AI 源分组 `[{id,name,lang}]` |
-| `GET /api/weather?city=` | 今日+周间预报(JMA,今日最低为 AMeDAS 实测);省略 `city` 用默认城市 |
+| `GET /api/weather?city=` | 今日+周间预报(JMA;今日最低为 AMeDAS 实测,最高不低于实测);省略 `city` 用默认城市 |
 | `GET /api/weather/hourly?city=` | 逐时预报条(met.no) |
 | `GET /api/news?ai=` | `{ai, japan}`:AI 栏(按 `ai=` 选源)+ 主要新闻(Google News,NERV 警报置顶 `alert:true`) |
 | `GET /api/fx` | 汇率 `{base,quote,rate,updated,baseLabel,quoteLabel}` |
@@ -179,7 +179,7 @@ chrome.exe --kiosk --app=http://<linux机器IP>:12345 --user-data-dir=C:\hiyori-
 | `GET /api/earthquake/latest` | 最新一次地震 |
 | `GET /api/radar/frames?city=` | 雨云雷达帧列表 `{city,now,frames:[{time,kind,layer}]}`:旧→新,`time` 为 JST,`kind` 为 `obs`(实况)/`fcst`(预测),`now`=最新实况帧下标。帧列表全国共用一份,缓存约 60 秒 |
 | `GET /api/radar/quake` | 地震画面叠加用的逐小时雨量预报 `{box,frames:[{time,image,coarse}]}`:旧→新,下一小时到 `RADAR_QUAKE_HOURS`,`coarse`=+7 小时起的 5 km 数值预报;每张 `image` 覆盖 `box`=[西经度,南纬度,东经度,北纬度] 的经纬度网格。与 `/api/radar/frames` 共用缓存,失败或数据过旧时 `frames: []` |
-| `GET /api/radar/view/{city}/{W}x{H}/base.jpg` · `GET /api/radar/view/{city}/{W}x{H}/{layer}.png` · `GET /api/radar/outlook/{member}/{basetime}/{validtime}.png` | 拼好的整图:城市雷达的暗色底图 / 某帧雨量(城市居中,`W`、`H` 为 64 的倍数、≤2048),地震画面某小时雨量。未知城市/尺寸/图层直接 404、不访问上游;只取日本范围内的瓦片(瓦片 LRU 32 MB、整图 LRU 48 MB,按总字节封顶,同一瓦片/整图并发只做一次);上游 404 的雨量瓦片按「无雨」处理,任一瓦片失败/超时→502 且不缓存 |
+| `GET /api/radar/view/{city}/{W}x{H}/base.jpg` · `GET /api/radar/view/{city}/{W}x{H}/{layer}.png` · `GET /api/radar/outlook/{member}/{basetime}/{validtime}.png` | 拼好的整图:城市雷达的暗色底图 / 某帧雨量(城市居中,`W`、`H` 为 64 的倍数、≤2048),地震画面某小时雨量。未知城市/尺寸/图层直接 404、不访问上游;只取日本范围内的瓦片(瓦片 LRU 32 MB、整图 LRU 48 MB,按总字节封顶,同一瓦片/整图并发只做一次);底图瓦片 404 按空白海面处理;雨量瓦片 404 说明该帧还没发全(已发布帧在日本范围内无雨也是 200),与任一瓦片失败/超时一样→502 且不缓存 |
 | `GET /api/demo/quake` · `GET /api/demo/eew` | 注入样例事件预览地震屏(仅 `ENABLE_DEMO=True` 时挂载) |
 
 所有数据接口在上游抓取失败时保留上一份好数据(`last-good`),永不返回空白栏。
@@ -251,7 +251,7 @@ hiyori/
 ├── backend/
 │   ├── main.py             FastAPI：API + WebSocket + 托管前端 + 缓存/健康
 │   ├── config.py           所有可调参数
-│   ├── weather.py          JMA 天气抓取与解析(+AMeDAS 今日最低)
+│   ├── weather.py          JMA 天气抓取与解析(+AMeDAS 今日实测高低温)
 │   ├── news.py             RSS 标题聚合
 │   ├── fx.py               汇率抓取 (open.er-api)
 │   ├── anime.py            今日新番放送 (Jikan/MAL)

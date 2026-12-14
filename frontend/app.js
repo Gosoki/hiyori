@@ -293,14 +293,10 @@ async function init() {
   setInterval(loadFx, 60 * 60 * 1000);       // upstream rates only change ~daily
   setInterval(loadHoliday, 60 * 60 * 1000);   // hourly; re-count days across midnight
   setInterval(loadAnime, 60 * 60 * 1000);   // hourly fetch
-  let animeCutoff = jstHour() >= 18;        // the 18:00 cutoff flips once a day; re-render only then
   setInterval(() => {
     if (!lastAnime || !lastAnime.length ||                            // still empty (Jikan outage) → retry soon
         (lastAnimeDay && jstDateISO() !== lastAnimeDay)) loadAnime(); // JST day rolled over → refetch
-    else if ((jstHour() >= 18) !== animeCutoff) {                     // crossed 18:00 → drop what already aired
-      animeCutoff = jstHour() >= 18;
-      renderAnime(lastAnime);
-    }
+    else renderAnime(lastAnime);                                      // drop what has aired since
   }, 10 * 60 * 1000);
   observeNewsLists();   // re-fit whenever a news list's height changes (weather render, orientation…)
   setInterval(pollQuake, 60 * 1000);            // WS delivers instantly; this is only the fallback (90s hold still caught)

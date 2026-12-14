@@ -145,6 +145,13 @@ function jstDateISO() {   // today's date in JST as "YYYY-MM-DD"
   }).format(new Date());
 }
 
+function jstMinutes() {   // minutes since 00:00 JST (anime times count on past 24:00)
+  const [h, m] = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(new Date()).split(":").map(Number);
+  return (h % 24) * 60 + m;   // some engines say "24:00" at midnight
+}
+
 function jstHour() {
   return Number(new Intl.DateTimeFormat("en-GB", {
     timeZone: "Asia/Tokyo", hour: "2-digit", hour12: false,

@@ -113,7 +113,8 @@ def _match_station(areas, city_name):
 
 # JMA publishes today's high only while it is still a forecast: by ~17:00 JST the
 # short-term series has rolled over to tomorrow and today's number is simply gone
-# (the low comes from AMeDAS, which can miss a beat too). Remember the last ones
+# (the low comes from AMeDAS, which can miss a beat too; the AMeDAS high is folded
+# in after the memo, fresh each fetch). Remember the last ones
 # we saw (per city, per JST day) so the today card
 # keeps showing the real daily high/low for the rest of the day instead of blanking
 # — otherwise the frontend falls back to the hourly strip, which starts at the
@@ -141,9 +142,15 @@ async def fetch_weather(cfg, weekly_count=6):
         r.raise_for_status()
         data = r.json()
         result = _parse(data, cfg)
-        result["today"]["tempMin"] = await _observed_min(client, _station_code(data, cfg))
+        obs_max, obs_min = await _observed(client, _station_code(data, cfg))
     result["weekly"] = result["weekly"][:weekly_count]   # fixed length (JMA gives 6–7)
-    _apply_today_temp_memo(cfg, result["today"])
+    today = result["today"]
+    today["tempMin"] = obs_min
+    _apply_today_temp_memo(cfg, today)
+    # The day's real high is at least what was already measured: a forecast can
+    # undershoot, and a cold front makes midnight the warmest hour — "11° / 14°".
+    if obs_max is not None and (today["tempMax"] is None or obs_max > today["tempMax"]):
+        today["tempMax"] = obs_max
     return result
 
 
@@ -156,11 +163,20 @@ def _parse(data, cfg, today=None):
     ts = short["timeSeries"]
 
     warea = _match_area(ts[0]["areas"], cfg["class10_code"])
-    code0 = (warea.get("weatherCodes") or [""])[0] or ""     # element may be null
+    # Today's slot, by date: from midnight until the 05:00 issue the current one is
+    # still yesterday's 17:00 issue, whose slot 0 is *last night* (observed: a 🌧️
+    # "雨夜のはじめ頃くもり" card at 03:00 on a 曇時々晴 day).
+    days = [str(d)[:10] for d in (ts[0].get("timeDefines") or [])]
+    i = days.index(today) if today in days else 0
+
+    def pick(key):
+        v = warea.get(key) or []
+        return v[i] if i < len(v) else ""
+    code0 = pick("weatherCodes") or ""                       # element may be null
     icon0, short0 = _icon(code0)
     # JMA separates the text with full-width spaces at odd points (e.g. around
     # "まで"), which reads awkwardly. Japanese has no spaces — drop them entirely.
-    text0 = ((warea.get("weathers") or [""])[0] or "").replace("　", "").replace(" ", "").strip() or short0
+    text0 = (pick("weathers") or "").replace("　", "").replace(" ", "").strip() or short0
     tmax = _today_max(ts, cfg, today)
 
     result = {
@@ -238,25 +254,29 @@ def _station_code(data, cfg):
         return None
 
 
-async def _observed_min(client, code):
-    """Today's lowest temperature so far at the AMeDAS station (rounded °C), or None.
-    An observation failure must never cost the forecast: the memo or the hourly
-    strip covers the gap."""
+async def _observed(client, code):
+    """(highest, lowest) temperature so far today at the AMeDAS station, rounded °C,
+    each None when unknown. An observation failure must never cost the forecast:
+    the memo or the hourly strip covers the gap."""
     if not code:
-        return None
+        return None, None
     try:
         r = await client.get(AMEDAS_LATEST_URL)
         r.raise_for_status()
         t = datetime.datetime.fromisoformat(r.text.strip()).astimezone(JST)
         # JMA's day ends at 24:00, so the 00:00 slot still carries yesterday's low.
         if t.date() != datetime.datetime.now(JST).date() or (t.hour, t.minute) == (0, 0):
-            return None
+            return None, None
         r = await client.get(AMEDAS_POINT_URL.format(code=code, block=f"{t:%Y%m%d}_{t.hour // 3 * 3:02d}"))
         r.raise_for_status()
-        v = (r.json().get(f"{t:%Y%m%d%H%M}00", {}).get("minTemp") or [None])[0]
-        return int(math.floor(v + 0.5)) if isinstance(v, (int, float)) else None
+        slot = r.json().get(f"{t:%Y%m%d%H%M}00", {})
+
+        def temp(key):
+            v = (slot.get(key) or [None])[0]
+            return int(math.floor(v + 0.5)) if isinstance(v, (int, float)) else None
+        return temp("maxTemp"), temp("minTemp")
     except (httpx.HTTPError, ValueError, AttributeError):
-        return None
+        return None, None
 
 
 def _weekly(week, cfg, today):

@@ -131,6 +131,7 @@ function showQuakeLayout(ev) {
   document.getElementById("quake-toggle").classList.add("active");
   // a system takeover is about the quake alone: no rain (and none left over from a 🗾 browse)
   if (ev) stopQuakeRain(); else startQuakeRain();
+  if (ev) closeLink();   // and nothing left running under it (the link page would outlast the hold)
 }
 
 // Idle timer for a manually-opened overlay: return to the dashboard if untouched,

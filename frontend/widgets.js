@@ -74,13 +74,20 @@ async function loadAnime() {
   } catch (_) { /* keep last */ }
 }
 
+const ANIME_ON_AIR_MIN = 30;   // a show stays listed this long after it starts
+
 function renderAnime(list) {
   const body = document.getElementById("anime-body");
   if (!body) return;
   let items = Array.isArray(list) ? list : [];
-  // From 18:00 on, drop shows that already aired earlier today (before 18:00);
-  // 18:00–23:59 today plus next-day late-night (24:00+) stay.
-  if (jstHour() >= 18) items = items.filter((a) => a.time >= "18:00");
+  // Only what is still to come (or on air: an episode runs ~30 min). The list runs
+  // 00:00–29:59, and its 00:00–05:59 shows already aired last night as 24:00+ —
+  // left in, they filled all 9 cells until noon and tonight's never showed.
+  const now = jstMinutes() - ANIME_ON_AIR_MIN;
+  items = items.filter((a) => {
+    const [h, m] = String(a.time).split(":").map(Number);
+    return !(h * 60 + m < now);                 // unparsable time: keep it
+  });
   if (!items.length) { body.innerHTML = `<span class="slot-dim">${t("comingSoon")}</span>`; return; }
   const shown = items.slice(0, 9);              // fixed 3-column grid, chronological (backend already sorted)
   const rows = Math.ceil(shown.length / 3);     // ≤3 rows; fewer rows → more lines/cell

@@ -130,6 +130,21 @@ def test_todays_forecast_slot_is_not_a_low(cfg):
     assert W._shortterm_temps(data[0]["timeSeries"], cfg)["2026-12-02"] == (17, 8), "tomorrow's real low lost"
 
 
+def test_after_midnight_the_card_shows_today_not_last_night(cfg):
+    """JMA's 17:00 issue, verbatim (2026-12-14), is still the current one at 03:00
+    on the 15th: slot 0 is last night. The card must show the 15th's slot."""
+    data = [{"timeSeries": [
+        {"timeDefines": ["2026-12-14T17:00:00+09:00", "2026-12-15T00:00:00+09:00", "2026-12-16T00:00:00+09:00"],
+         "areas": [{"area": {"code": cfg["class10_code"]}, "weatherCodes": ["302", "201", "201"],
+                    "weathers": ["雨　夜のはじめ頃　くもり", "くもり　昼前　から　夕方　晴れ", "くもり　時々　晴れ"]}]},
+    ]}]
+    assert W._parse(data, cfg, today="2026-12-15")["today"]["code"] == "201"
+    assert W._parse(data, cfg, today="2026-12-15")["today"]["text"] == "くもり昼前から夕方晴れ"
+    assert W._parse(data, cfg, today="2026-12-14")["today"]["code"] == "302", "evening: tonight is today"
+    data[0]["timeSeries"][0]["areas"][0]["weatherCodes"] = ["302"]              # short list: no IndexError
+    assert W._parse(data, cfg, today="2026-12-15")["today"]["code"] == ""
+
+
 def test_station_code_comes_from_the_forecast_itself(jma_tokyo, cfg):
     assert W._station_code(jma_tokyo, cfg) == "44132"
     assert W._station_code([{"timeSeries": []}], cfg) is None
@@ -167,31 +182,78 @@ def _now(h, m):
 
 
 @pytest.mark.parametrize("raw,expect", [(5.2, 5), (5.5, 6), (-2.5, -2), (-0.4, 0)])
-def test_observed_min_reads_the_newest_slot(raw, expect):
+def test_observed_reads_the_newest_slot(raw, expect):
     import asyncio
     t = _now(15, 50)
-    c = _amedas(t.isoformat(), {f"{t:%Y%m%d}154000": {"minTemp": [99.0, 0]},
-                                f"{t:%Y%m%d}155000": {"temp": [17.1, 0], "minTemp": [raw, 0]}})
-    assert asyncio.run(W._observed_min(c, "44132")) == expect
+    c = _amedas(t.isoformat(), {f"{t:%Y%m%d}154000": {"minTemp": [99.0, 0], "maxTemp": [-99.0, 0]},
+                                f"{t:%Y%m%d}155000": {"temp": [17.1, 0], "minTemp": [raw, 0], "maxTemp": [20.7, 0]}})
+    assert asyncio.run(W._observed(c, "44132")) == (21, expect)
     assert c.asked[-1].endswith(f"/point/44132/{t:%Y%m%d}_15.json"), "wrong 3-hour file"
 
 
-def test_observed_min_gives_up_quietly():
+def test_observed_gives_up_quietly():
     import asyncio
     t = _now(15, 50)
-    run = lambda c, code="44132": asyncio.run(W._observed_min(c, code))
-    assert run(_amedas(t.isoformat(), fail=True)) is None, "an outage must not fail the forecast"
-    assert run(_amedas(t.isoformat(), {})) is None, "slot missing"
-    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"temp": [17.1, 0]}})) is None, "no minTemp"
-    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"minTemp": [None, 5]}})) is None, "missing value"
-    assert run(_amedas("garbage")) is None
-    assert run(_amedas(t.isoformat()), None) is None, "no station"
-    # the 00:00 slot still holds yesterday's low (JMA's day ends at 24:00), and a
-    # stale latest_time from yesterday is no reading for today
+    none = (None, None)
+    run = lambda c, code="44132": asyncio.run(W._observed(c, code))
+    assert run(_amedas(t.isoformat(), fail=True)) == none, "an outage must not fail the forecast"
+    assert run(_amedas(t.isoformat(), {})) == none, "slot missing"
+    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"temp": [17.1, 0]}})) == none, "no extremes"
+    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"minTemp": [None, 5], "maxTemp": [9.0, 0]}})) == (9, None)
+    assert run(_amedas("garbage")) == none
+    assert run(_amedas(t.isoformat()), None) == none, "no station"
+    # the 00:00 slot still holds yesterday's extremes (JMA's day ends at 24:00), and
+    # a stale latest_time from yesterday is no reading for today
     midnight = _now(0, 0)
-    assert run(_amedas(midnight.isoformat(), {f"{midnight:%Y%m%d}000000": {"minTemp": [3.0, 0]}})) is None
+    assert run(_amedas(midnight.isoformat(), {f"{midnight:%Y%m%d}000000": {"minTemp": [3.0, 0]}})) == none
     y = t - datetime.timedelta(days=1)
-    assert run(_amedas(y.isoformat(), {f"{y:%Y%m%d%H%M}00": {"minTemp": [3.0, 0]}})) is None
+    assert run(_amedas(y.isoformat(), {f"{y:%Y%m%d%H%M}00": {"minTemp": [3.0, 0]}})) == none
+
+
+@pytest.mark.parametrize("forecast,obs_max,obs_min,expect", [
+    ("20", 18.4, 5.2, (20, 5)),      # forecast high still ahead: keep it
+    ("20", 20.7, 5.2, (21, 5)),      # the day already beat its forecast
+    ("11", 14.2, 9.0, (14, 9)),      # cold front: midnight was warmest — never "11° / 14°"
+])
+def test_todays_high_is_at_least_what_was_measured(monkeypatch, cfg, forecast, obs_max, obs_min, expect):
+    import asyncio
+    monkeypatch.setattr(W, "_today_temp_memo", {})
+    t = datetime.datetime.now(W.JST).replace(second=0, microsecond=0)
+    t = t.replace(minute=t.minute // 10 * 10)
+    if (t.hour, t.minute) == (0, 0):
+        t = t.replace(minute=10)
+    day = t.date().isoformat()
+    forecast_json = [{"timeSeries": [
+        {"timeDefines": [f"{day}T05:00:00+09:00"],
+         "areas": [{"area": {"code": cfg["class10_code"]}, "weatherCodes": ["100"], "weathers": ["晴れ"]}]},
+        {"timeDefines": [f"{day}T12:00:00+09:00"], "areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["0"]}]},
+        {"timeDefines": [f"{day}T09:00:00+09:00", f"{day}T00:00:00+09:00"],
+         "areas": [{"area": {"name": cfg["city_name"], "code": "44132"}, "temps": [forecast, forecast]}]},
+    ]}]
+    amedas = _amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"maxTemp": [obs_max, 0], "minTemp": [obs_min, 0]}})
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return forecast_json
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            return Resp() if "/forecast/" in url else await amedas.get(url)
+
+    monkeypatch.setattr(W.httpx, "AsyncClient", lambda *a, **kw: Client())
+    today = asyncio.run(W.fetch_weather(cfg))["today"]
+    assert (today["tempMax"], today["tempMin"]) == expect
 
 
 # --------------------------------------------------------------------------

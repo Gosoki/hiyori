@@ -497,16 +497,20 @@ def _view_grid(lat, lon, w, h):
     return (x0, y0, cols, rows), (left - x0 * 256, top - y0 * 256)
 
 
-async def _tiles(urls):
+async def _tiles(urls, blank_404):
     """{(i, j): PNG bytes} for the grid's tiles that exist. A None url (outside the
-    served area) and an upstream 404 are simply absent; any 502 fails the image."""
+    served area) is simply absent; so is an upstream 404 when `blank_404` (a base
+    map has no tile for open sea). Anything else fails the image — a rain 404
+    included: JMA serves every tile of a published frame over Japan (a 200, empty
+    when dry), so a 404 means the frame is not fully out yet, and an image made
+    from it would be cached as "dry" for a day."""
     keys = list(urls)
     got = await asyncio.gather(*(get_tile(urls[k]) if urls[k] else _absent() for k in keys))
     out = {}
     for k, (status, body) in zip(keys, got):
         if status == 200:
             out[k] = body
-        elif status != 404:
+        elif status != 404 or not blank_404:
             raise ImageFailed()
     return out
 
@@ -519,7 +523,10 @@ def _mosaic(tiles, cols, rows, mode, fill):
     im = Image.new(mode, (cols * 256, rows * 256), fill)
     for (i, j), body in tiles.items():
         try:
-            t = Image.open(io.BytesIO(body)).convert(mode)
+            t = Image.open(io.BytesIO(body))      # lazy: reads the header, decodes nothing yet
+            if t.size != (256, 256):              # a decompression bomb, or not a map tile at all
+                raise ValueError(f"tile is {t.size}")
+            t = t.convert(mode)
         except Exception as e:                   # noqa: BLE001 - truncated / not really a PNG
             raise BadTile((i, j)) from e
         im.paste(t, (i * 256, j * 256))
@@ -576,10 +583,10 @@ def _make_quake_rain(tiles, x0, y0, cols, rows):
     return _png(_fade(out, QUAKE_RAIN_ALPHA))
 
 
-async def _stitch(urls, make, *args):
+async def _stitch(urls, make, *args, blank_404=False):
     """Fetch the grid's tiles, then make(tiles, *args) in a worker thread (Pillow
     work must not hold up the event loop the earthquake push runs on)."""
-    tiles = await _tiles(urls)
+    tiles = await _tiles(urls, blank_404)
     try:
         return await asyncio.to_thread(make, tiles, *args)
     except BadTile as e:
@@ -621,7 +628,7 @@ async def view_base(lat, lon, w, h):
 
     async def make():
         urls = {(i, j): base_tile_url(str(z), str(x0 + i), str(y0 + j)) for i in range(cols) for j in range(rows)}
-        return await _stitch(urls, _make_view_base, grid, crop, w, h)
+        return await _stitch(urls, _make_view_base, grid, crop, w, h, blank_404=True)
     return await _image(f"base/{z}/{lat}/{lon}/{w}x{h}", make)
 
 

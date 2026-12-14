@@ -259,3 +259,24 @@ def test_demo_endpoints_are_unauthenticated_GETs(client):
     assert get(client, "/api/demo/quake").json() == {"ok": True}
     assert main.eq_service.active() is not None
     main.eq_service.current = None
+
+
+def test_a_broken_config_local_fails_loudly_a_missing_one_is_fine(tmp_path):
+    """config_local.py holds this server's overrides (CUSTOM_LINK, …). A typo'd import
+    inside it used to be swallowed as "no config_local", silently dropping them all."""
+    import subprocess
+    import sys
+    backend = str(config.__file__).rsplit("/", 1)[0]
+
+    def load(local=None):
+        if local is not None:
+            (tmp_path / "config_local.py").write_text(local)
+        return subprocess.run([sys.executable, "-c", "import config; print(config.CUSTOM_LINK)"],
+                              cwd=tmp_path, env={"PYTHONPATH": f"{tmp_path}:{backend}"},
+                              capture_output=True, text=True)
+
+    assert load().returncode == 0, "no config_local.py must be fine"
+    ok = load('CUSTOM_LINK = "http://lan/x"\n')
+    assert ok.returncode == 0 and ok.stdout.strip() == "http://lan/x"
+    bad = load('import no_such_module_xyz\nCUSTOM_LINK = "http://lan/x"\n')
+    assert bad.returncode != 0 and "no_such_module_xyz" in bad.stderr
