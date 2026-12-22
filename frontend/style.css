@@ -121,7 +121,6 @@ body.night::after { content: ""; position: fixed; inset: 0; z-index: 10; backgro
 .wx-bolt { fill: var(--wx-sun); stroke: var(--bg-panel); stroke-width: 3; paint-order: stroke; }
 .wx-fog, .wx-wind { fill: none; stroke: var(--wx-cloud); stroke-width: 4.5; stroke-linecap: round; }
 .wx-wind { stroke-width: 3.5; }
-.wx-arrow { fill: none; stroke: #8a8a8a; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
 .ui-line { fill: none; stroke: currentColor; stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ---- Header ---- */
@@ -214,12 +213,11 @@ button.chip { cursor: pointer; }
   font-size: clamp(20px, min(3.8vmin, 2.75vw), 54px); font-weight: 700; line-height: 1.2;
 }
 .t-wd { flex: 0 0 auto; }   /* weekday pinned to the right of the date line */
-/* icon, temperature, high/low side by side. When a cold snap needs the room ("-18°" beside
-   two pictures) the pictures give way, so the card keeps its height */
+/* icon, temperature, high/low side by side. When a cold snap needs the room ("-18°") the
+   icon gives way, so the card keeps its height */
 .t-main { display: flex; align-items: center; gap: clamp(6px, min(1.3vmin, 0.8vw), 22px); min-width: 0; }
-.t-icon { flex: 0 1 auto; min-width: 0; font-size: clamp(44px, min(9vmin, 5.4vw), 124px); line-height: 1; }
+.t-icon { flex: 0 1 auto; min-width: 0; font-size: clamp(44px, min(10.4vmin, 7vw), 144px); line-height: 1; }
 .t-icon .wx { max-width: 100%; }
-.t-icon .wx-then { height: 0.82em; }        /* "A then B" is two pictures wide */
 .t-main > :not(.t-icon) { flex: 0 0 auto; }
 .t-now { font-family: var(--num); font-size: clamp(40px, min(10vmin, 6.8vw), 144px); font-weight: 600; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .t-now .deg { font-size: 0.45em; vertical-align: 0.75em; font-weight: 500; }
@@ -282,7 +280,6 @@ button.chip { cursor: pointer; }
 .day .d-md    { grid-area: date;  justify-self: start;  font-family: var(--num); font-size: var(--fs-sm); color: var(--text-dim); }
 .day .d-icon  { grid-area: icon;  justify-self: center; font-size: clamp(28px, 6.4vmin, 90px); line-height: 1; max-width: 100%; }
 .day .d-icon .wx { max-width: 100%; }
-.day .d-icon .wx-then { height: 0.78em; margin: 0.11em 0; }
 .day .d-temps { grid-area: temps; justify-self: start;  font-family: var(--num); font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; }
 .day .d-temps .hi { color: var(--temp-hi); }
 .day .d-temps .lo { color: var(--temp-lo); }

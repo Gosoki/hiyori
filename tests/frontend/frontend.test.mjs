@@ -726,11 +726,15 @@ test("every weather picture the backend can name is drawn; an unknown one is lef
   for (const a of kinds) {
     assert.match(ev(`wxIcon("${a}")`), /^<svg/, a);
     for (const b of kinds) {
-      if (a !== b) assert.match(ev(`wxIcon("${a}>${b}")`), /wx-then/, `${a}>${b}`);
+      if (a !== b) assert.match(ev(`wxIcon("${a}>${b}")`), /^<svg class="wx" viewBox="0 0 64 64"/, `${a}>${b}: one picture`);
     }
   }
   for (const s of ["sun+cloud", "cloud+moon", "sun+thunder", "snow+rain", "rain+cloud"]) assert.match(ev(`wxIcon("${s}")`), /^<svg/, s);
   for (const s of ["", null, "☀️", "nope", "nope>sun"]) assert.equal(ev(`wxIcon(${JSON.stringify(s)})`), "");
+  // 後 is one picture too: what falls is in it whichever half it is, and a morning fog is not
+  for (const s of ["sun>rain", "rain>sun", "cloud>rain", "rain>cloud", "sun>thunder"]) assert.match(ev(`wxIcon("${s}")`), /wx-drop/, s);
+  for (const s of ["sun>snow", "snow>sun", "cloud>snow", "snow>cloud", "cloud>sleet", "rain>snow"]) assert.match(ev(`wxIcon("${s}")`), /wx-flake/, s);
+  for (const s of ["sun>cloud", "cloud>sun", "fog>sun"]) assert.match(ev(`wxIcon("${s}")`), /wx-sun/, s);
   // a picture must never carry "undefined"/NaN geometry
   assert.doesNotMatch(ev(`["storm","blizzard","sleet","sun+rain","moon>snow"].map(wxIcon).join("")`), /undefined|NaN/);
 });

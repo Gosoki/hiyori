@@ -9,7 +9,7 @@
 // wxIcon(spec) draws the specs backend/weather.py writes:
 //   "sun"        one kind
 //   "sun+cloud"  A 時々/一時 B — one picture, the first kind dominant
-//   "sun>rain"   A 後 B — two pictures with an arrow, the way 気象庁 draws it
+//   "sun>rain"   A 後 B — the same single picture; the text beside it says which comes first
 const WX_CLOUD = "M17.5 48a11 11 0 0 1-1-22 15 15 0 0 1 28.7-3.4A12.8 12.8 0 0 1 46 48Z";
 
 const wxAt = (x, y, k, inner) => `<g transform="translate(${x} ${y}) scale(${k})">${inner}</g>`;
@@ -59,6 +59,7 @@ function wxOne(kind, sky, light) {
 }
 
 function wxPair(a, b) {
+  if (a === "fog") return wxOne(b);              // a morning fog that clears: the day is what follows
   const sky = [a, b].find((k) => k === "sun" || k === "moon");
   if (sky) {
     const other = a === sky ? b : a;
@@ -74,13 +75,9 @@ function wxPair(a, b) {
 }
 
 function wxIcon(spec) {
-  const one = (s) => { const [a, b] = s.split("+"); return b ? wxPair(a, b) : wxOne(a); };
-  const [a, b] = String(spec || "").split(">");
-  const left = one(a), right = b ? one(b) : "";
-  if (!left) return "";                          // unknown code: no picture rather than a wrong one
-  if (!right) return `<svg class="wx" viewBox="0 0 64 64" aria-hidden="true">${left}</svg>`;
-  return `<svg class="wx wx-then" viewBox="0 0 122 64" aria-hidden="true">${wxAt(0, 6, 0.82, left)}` +
-    `<path class="wx-arrow" d="M57 24l8 8-8 8"/>${wxAt(70, 6, 0.82, right)}</svg>`;
+  const [a, b] = String(spec || "").split(/[+>]/);
+  const art = b ? wxPair(a, b) : wxOne(a);
+  return art && `<svg class="wx" viewBox="0 0 64 64" aria-hidden="true">${art}</svg>`;   // unknown code: no picture rather than a wrong one
 }
 
 // ---- interface -------------------------------------------------------------
