@@ -214,15 +214,14 @@ button.chip { cursor: pointer; }
   font-size: clamp(20px, min(3.8vmin, 2.75vw), 54px); font-weight: 700; line-height: 1.2;
 }
 .t-wd { flex: 0 0 auto; }   /* weekday pinned to the right of the date line */
-/* icon, temperature, high/low side by side. When a cold snap needs the room ("-18.5°" beside
+/* icon, temperature, high/low side by side. When a cold snap needs the room ("-18°" beside
    two pictures) the pictures give way, so the card keeps its height */
 .t-main { display: flex; align-items: center; gap: clamp(6px, min(1.3vmin, 0.8vw), 22px); min-width: 0; }
 .t-icon { flex: 0 1 auto; min-width: 0; font-size: clamp(44px, min(9vmin, 5.4vw), 124px); line-height: 1; }
 .t-icon .wx { max-width: 100%; }
 .t-icon .wx-then { height: 0.82em; }        /* "A then B" is two pictures wide */
 .t-main > :not(.t-icon) { flex: 0 0 auto; }
-.t-now { font-family: var(--num); font-size: clamp(40px, min(10vmin, 5.6vw), 144px); font-weight: 600; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.t-now .dec { font-size: 0.5em; }
+.t-now { font-family: var(--num); font-size: clamp(40px, min(10vmin, 6.8vw), 144px); font-weight: 600; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .t-now .deg { font-size: 0.45em; vertical-align: 0.75em; font-weight: 500; }
 /* high above low, in the weekly strip's colours; side by side when there is no reading */
 .t-side { margin-left: auto; text-align: right; }

@@ -110,7 +110,7 @@ function renderWeather(data) {
     `<span id="today-wd" class="t-wd">${formatWeekday()}</span></div>` +
     `<div class="t-main${now ? "" : " no-now"}">` +
       `<div class="t-icon">${wxIcon(today.icon)}</div>` +
-      (now ? `<div class="t-now">${now.temp.toFixed(1).replace(/\.\d$/, `<span class="dec">$&</span>`)}<span class="deg">°</span></div>` : "") +
+      (now ? `<div class="t-now">${Math.round(now.temp)}<span class="deg">°</span></div>` : "") +
       `<div class="t-side">` +
         `<div class="t-temps"><span class="hi">${temp(tMax)}</span><span class="t-sep"> / </span><span class="lo">${temp(tMin)}</span></div>` +
         air.map((s) => `<div class="t-air">${escapeHtml(s)}</div>`).join("") +

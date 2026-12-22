@@ -126,7 +126,7 @@ test("boots and renders every panel", async (t) => {
   await settle();
   assert.deepEqual(errs, [], "script errors during boot");
   assert.equal(txt("city"), "東京");
-  assert.match(txt("today"), /29\.6°/, "the observed temperature");
+  assert.match(txt("today"), /30°34°/, "the observed temperature");
   assert.match(txt("today"), /34°/);
   assert.match(txt("today"), /71%/, "humidity");
   assert.equal($("weekly").children.length, 6);
@@ -178,6 +178,16 @@ test("any chance of rain but 0 is coloured, more so the likelier it is", async (
   assert.deepEqual(classes("#today .t-pop"), ["pop-0", "pop-lo", "pop-mid", "pop-hi"]);
   assert.deepEqual(classes("#weekly .d-pop"), ["pop-0", "pop-lo", "pop-mid", "pop-hi"]);
   assert.deepEqual([...w.document.querySelectorAll("#today .t-text span")].map((e) => e.textContent), ["晴れ", "後くもり"]);
+});
+
+test("the current temperature is a whole number", async (t) => {
+  const { w, ev } = boot(t);
+  await settle();
+  const shown = (temp) => {
+    ev(`renderWeather({city:"x",today:{icon:"sun",text:"晴れ",now:{temp:${temp}}},weekly:[]})`);
+    return w.document.querySelector("#today .t-now").textContent;
+  };
+  assert.deepEqual([3.8, 12.5, -0.4, -2.6].map(shown), ["4°", "13°", "0°", "-3°"]);
 });
 
 // ---------------------------------------------------------------------- XSS
@@ -801,13 +811,13 @@ test("another city: its name at once, none of the old one's weather, and asked a
   await settle();
   ev(`lang = "zh"; applyI18n(); lang = "ja"; applyI18n()`);
   assert.equal(txt("city"), "大阪");
-  assert.doesNotMatch(txt("today"), /29\.6/, "東京's temperature under 大阪's name");
+  assert.doesNotMatch(txt("today"), /30°34°/, "東京's temperature under 大阪's name");
   assert.ok($("weekly").classList.contains("other-city") && $("hourly").classList.contains("other-city"));
   assert.ok(ev("retry.every((l) => !l.has())"));
   up = true;
   ev("retry.forEach((l) => l.load())");
   await settle();
-  assert.match(txt("today"), /29\.6/);
+  assert.match(txt("today"), /30°34°/);
   assert.match(txt("alert-banner"), /^大阪 レベル5/);
   assert.equal(w.document.querySelectorAll(".other-city").length, 0);
   assert.ok(ev("retry.every((l) => l.has())"));
