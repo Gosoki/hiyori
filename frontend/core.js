@@ -59,6 +59,8 @@ function formatDateOnly() {
   if (!clockFmt) buildClockFormatters();
   return clockFmt.date.format(new Date());
 }
+// one character in Chinese as in Japanese: 三, not 周三 (English "narrow" is a bare T for two days)
+const weekdayStyle = () => (locale === "zh-CN" ? "narrow" : "short");
 function formatWeekday() {
   if (!clockFmt) buildClockFormatters();
   return clockFmt.wd.format(new Date());
@@ -67,7 +69,7 @@ function buildClockFormatters() {
   clockFmt = {
     time: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hour12: false }),
     date: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", month: "short", day: "numeric" }),
-    wd: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", weekday: "short" }),
+    wd: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", weekday: weekdayStyle() }),
   };
 }
 
@@ -185,7 +187,7 @@ function weekdayInfo(dateStr, fallbackWd, fallbackMd) {
   const [y, m, d] = dateStr.split("-").map(Number);
   const dt = new Date(y, m - 1, d);
   return {
-    wd: new Intl.DateTimeFormat(locale, { weekday: "short" }).format(dt),
+    wd: new Intl.DateTimeFormat(locale, { weekday: weekdayStyle() }).format(dt),
     md: `${m}/${d}`,
     dow: dt.getDay(),
   };

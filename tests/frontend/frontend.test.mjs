@@ -190,6 +190,17 @@ test("the current temperature is a whole number", async (t) => {
   assert.deepEqual([3.8, 12.5, -0.4, -2.6].map(shown), ["4°", "13°", "0°", "-3°"]);
 });
 
+test("the weekday is one character in Chinese and Japanese, a short word in English", async (t) => {
+  const { w, ev } = boot(t);
+  await settle();
+  for (const [l, re] of [["zh", /^[日一二三四五六]$/], ["ja", /^[日月火水木金土]$/], ["en", /^[A-Z][a-z]{2}$/]]) {
+    ev(`lang = "${l}"; applyI18n()`);
+    const shown = [...w.document.querySelectorAll("#today-wd, #weekly .d-wd")].map((e) => e.textContent);
+    assert.ok(shown.length > 1);
+    for (const s of shown) assert.match(s, re, l);
+  }
+});
+
 // ---------------------------------------------------------------------- XSS
 test("the anime panel lists only what is still to come (or on air)", async (t) => {
   const { ev, txt } = boot(t);
