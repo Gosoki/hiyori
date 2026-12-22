@@ -5,6 +5,8 @@ tablets: same event shape, same intensity codes, and — critically — the same
 quake_key, so a quake reported by both sources appears once, not twice.
 """
 import asyncio
+import json
+import re
 
 import pytest
 
@@ -191,8 +193,10 @@ def test_a_report_whose_download_failed_is_retried_next_poll(monkeypatch):
     asyncio.run(J.fetch_reports("feed", seen))          # prime
     target = next(u for u in list(seen) if "VXSE53" in u)
     seen.discard(target)                                # newly published
-    assert asyncio.run(J.fetch_reports("feed", seen)) == []
+    cond = {"etag": "the feed as we know it"}
+    assert asyncio.run(J.fetch_reports("feed", seen, cond=cond)) == []
     assert target not in seen, "a failed download was marked seen"
+    assert cond == {}, "the feed would answer 304 and the retry never come"
     state["fail"] = False
     out = asyncio.run(J.fetch_reports("feed", seen))
     assert len(out) == 1 and target in seen
@@ -272,3 +276,30 @@ def _install_fake_http(monkeypatch, corrupt_first=False):
             return Resp(reports[state["n"] % len(reports)])
 
     monkeypatch.setattr(J.httpx, "AsyncClient", lambda *a, **kw: Client())
+
+
+def test_an_undetermined_magnitude_is_valid_json():
+    """JMA writes NaN for M不明 and for M8超 (2011-03-11): as JSON that is a frame every
+    tablet drops and an /api/earthquake/current that answers 500 — for the worst quakes."""
+    xml = load_bytes("jma_vxse53_0.xml").decode()
+    xml = re.sub(r"(<jmx_eb:Magnitude[^>]*>)[^<]*<", r"\1NaN<", xml)
+    ev = J.parse_report(xml.encode())
+    assert ev["hypocenter"]["magnitude"] == -1
+    json.dumps(ev, allow_nan=False)
+
+
+@pytest.mark.parametrize("text,value", [
+    ("津波警報等（大津波警報・津波警報あるいは津波注意報）を発表中です。", "Warning"),   # today's sentence names no grade
+    ("この地震による津波の心配はありません。", "None"),
+    ("この地震により、日本の沿岸では若干の海面変動があるかもしれませんが、被害の心配はありません。", "NonEffective")])
+def test_the_tsunami_sentence_claims_no_more_than_it_says(text, value):
+    xml = load_bytes("jma_vxse53_0.xml").decode()
+    xml = re.sub(r"(<ForecastComment[^>]*>.*?<Text>)[^<]*<", lambda m: m.group(1) + text + "<", xml, flags=re.S)
+    assert J.parse_report(xml.encode())["tsunami"] == value
+
+
+def test_the_fallback_colours_the_same_areas_as_p2p():
+    from earthquake import STATION_AREA
+    ev = J.parse_report(load_bytes("jma_vxse53_0.xml"))
+    assert ev["areas"] and {a["name"] for a in ev["areas"]} <= set(STATION_AREA.values())
+    assert ev["areas"][0]["scale"] == ev["maxScale"]

@@ -125,7 +125,7 @@ def test_merge_recent_replaces_an_earlier_bulletin_of_the_same_quake():
     second = {"originTime": "T1", "bulletin": "DetailScale"}
     other = {"originTime": "T0"}
     out = E._merge_recent([other, first], second, cap=5)
-    assert out[0] is second
+    assert out[0] == second
     assert first not in out
     assert other in out
 
@@ -285,35 +285,19 @@ def test_status_shape():
 # --------------------------------------------------------------------------
 # History
 # --------------------------------------------------------------------------
-def test_fetch_recent_dedups_bulletins_of_one_quake(monkeypatch, p2p_quakes):
-    class FakeResponse:
-        def __init__(self, data):
-            self._data = data
+def test_history_folds_the_bulletins_of_one_quake(p2p_quakes, monkeypatch):
+    async def get_list(url, **params):
+        return p2p_quakes if url == E.P2P_HISTORY_URL else []
 
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return self._data
-
-    class FakeClient:
-        def __init__(self, data):
-            self._data = data
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, *a, **kw):
-            return FakeResponse(self._data)
-
-    monkeypatch.setattr(E.httpx, "AsyncClient", lambda *a, **kw: FakeClient(p2p_quakes))
-    out = asyncio.run(E.fetch_recent_quakes(5))
-    assert len(out) <= 5
+    monkeypatch.setattr(E, "_get_list", get_list)
+    svc, seen = make_service()
+    asyncio.run(svc.refresh())
+    out = svc.recent
+    assert seen == [], "history is not news"
+    assert 0 < len(out) <= 5
     keys = [E.quake_key(e) for e in out]
     assert len(keys) == len(set(keys)), "the same quake appears twice"
+    assert keys == sorted(keys, reverse=True), "newest quake first"
 
 
 # --------------------------------------------------------------------------
@@ -493,7 +477,7 @@ def test_a_wolfx_warning_maps_its_areas_to_prefectures():
         wolfx(3, isWarn=True, MaxIntensity="5強", WarnArea=AREAS + broken)))
     assert ev["warn"] is True and ev["bulletin"] == "3警報" and ev["maxScale"] == 50
     assert [(r["name"], r["label"]) for r in ev["regions"]] == [
-        ("北海道", "5強"), ("新潟県", "5弱"), ("伊豆諸島北部", "4")], "a malformed area must be skipped, not fatal"
+        ("北海道", "5強"), ("新潟県", "5弱"), ("東京都", "4")], "a malformed area must be skipped, not fatal"
 
 
 def test_an_assumed_hypocentre_shows_unknown_not_jmas_placeholders(p2p_eews):
@@ -509,8 +493,9 @@ def test_an_assumed_hypocentre_shows_unknown_not_jmas_placeholders(p2p_eews):
 
 
 def test_a_warning_goes_out_from_whichever_source_is_first(p2p_eews):
-    """A 警報 outranks a 予報 (same serial included); the faster source wins and the
-    other's copy re-renders (P2P's areas); nothing older or lower-ranked follows."""
+    """A 警報 outranks a 予報 (same serial included). P2P numbers only the 警報, so its
+    copies cannot be placed among JMA's 第N報: once Wolfx's 警報 is up they could only
+    put older numbers back, and they stay out."""
     warn = dict(isWarn=True, MaxIntensity="5弱", WarnArea=AREAS)
     svc, seen = make_service()
     asyncio.run(svc.handle_wolfx(wolfx(2), 180))                 # 予報 第2報
@@ -522,13 +507,18 @@ def test_a_warning_goes_out_from_whichever_source_is_first(p2p_eews):
     asyncio.run(svc._handle(p2p_warning(p2p_eews, 3)))           # P2P late with an older one
     asyncio.run(svc._handle(p2p_warning(p2p_eews, 4)))           # P2P's copy of the latest
     assert [(e["source"], e["bulletin"]) for e in seen] == [
-        ("wolfx", "2予報"), ("wolfx", "2警報"), ("p2p", "2"), ("wolfx", "4警報"), ("p2p", "4")]
+        ("wolfx", "2予報"), ("wolfx", "2警報"), ("wolfx", "4警報")]
 
     svc, seen = make_service()                                   # P2P first this time
     asyncio.run(svc._handle(p2p_warning(p2p_eews, 1)))
     asyncio.run(svc.handle_wolfx(wolfx(1, **warn), 180))
     asyncio.run(svc.handle_wolfx(wolfx(1), 180))
-    assert [e["source"] for e in seen] == ["p2p"]
+    assert [(e["source"], e["warn"]) for e in seen] == [("p2p", True), ("wolfx", True)]
+
+    svc, seen = make_service()                                   # Wolfx's 警報 named no areas: P2P's do
+    asyncio.run(svc.handle_wolfx(wolfx(1, isWarn=True, MaxIntensity="5弱"), 180))
+    asyncio.run(svc._handle(p2p_warning(p2p_eews, 1)))
+    assert [e["source"] for e in seen] == ["wolfx", "p2p"] and seen[1]["areas"]
 
     svc, seen = make_service()                                   # a 警報 fails safe on intensity
     asyncio.run(svc.handle_wolfx(wolfx(1, isWarn=True, MaxIntensity="不明"), 180))

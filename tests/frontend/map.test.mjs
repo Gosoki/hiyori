@@ -1,11 +1,10 @@
-// map.js against the real 600 KB japan.geo.json, with a lightweight DOM stub —
-// jsdom's real SVG DOM is far too slow for 47 prefectures of path data.
+// map.js against the real japan.map.json, with a lightweight DOM stub — jsdom's real
+// SVG DOM is far too slow for 191 areas of path data, and has no layout to measure.
 //
-// What matters here is the naming mismatches between the feed and the geojson:
-// EEW prefecture names arrive without their 県/府/都 suffix, JMA splits Hokkaido
-// into four forecast regions the map has as one shape, and Okinawa lives in its
-// own inset that offshore epicentres still have to reach.
-import test from "node:test";
+// What matters: every area a report names is found and coloured, a report without
+// areas still colours its prefectures, the frame holds what it has to and does not
+// jump about, and what moves never redraws the map underneath.
+import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,269 +12,459 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FE = path.join(HERE, "..", "..", "frontend");
+const read = (f) => fs.readFileSync(path.join(FE, f), "utf8");
+const DATA = JSON.parse(read("japan.map.json"));
 
+let writes = 0;               // attribute writes on the base map, to see that nothing redraws it
 function El(tag) {
-  const e = {
-    tagName: tag, children: [], attrs: {}, style: {}, _cls: [], lastChild: null, parentNode: null,
-    setAttribute(k, v) { this.attrs[k] = v; },
-    getAttribute(k) { return this.attrs[k]; },
+  const cls = new Set();
+  return {
+    tagName: tag, children: [], attrs: {}, style: {}, parentNode: null, textContent: "",
+    clientWidth: 0, clientHeight: 0, offsetLeft: 0, offsetWidth: 0, fired: [],
+    dispatchEvent(e) { this.fired.push(e.type); },
+    setAttribute(k, v) {
+      writes++;
+      this.attrs[k] = String(v);
+      if (k === "class") this.className = v;
+    },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
     removeAttribute(k) { delete this.attrs[k]; },
-    querySelectorAll(tag) { return this.children.flatMap((c) => [...(c.tagName === tag ? [c] : []), ...c.querySelectorAll(tag)]); },
-    appendChild(c) { this.children.push(c); this.lastChild = c; c.parentNode = this; return c; },
-    insertBefore(c, ref) {
-      const i = this.children.indexOf(ref);
-      this.children.splice(i < 0 ? this.children.length : i, 0, c);
-      this.lastChild = this.children.at(-1); c.parentNode = this; return c;
-    },
-    removeChild(c) {
-      this.children = this.children.filter((x) => x !== c);
-      this.lastChild = this.children.at(-1) || null; c.parentNode = null; return c;
-    },
+    appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    insertBefore(c, ref) { this.children.splice(this.children.indexOf(ref), 0, c); c.parentNode = this; return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); c.parentNode = null; return c; },
     set innerHTML(_v) { this.children = []; },
-    set textContent(v) { this._text = v; },
+    set className(v) { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => cls.add(c)); },
+    get className() { return [...cls].join(" "); },
+    classList: {
+      contains: (c) => cls.has(c),
+      toggle: (c, on = !cls.has(c)) => { on ? cls.add(c) : cls.delete(c); return on; },
+    },
   };
-  e.classList = { add: (...c) => e._cls.push(...c), remove: () => {}, contains: (c) => e._cls.includes(c) };
-  return e;
 }
 
-function load() {
+let now = 0, timers = [];
+function load(W = 1536, H = 864) {
   const container = El("div");
+  container.clientWidth = W; container.clientHeight = H;
   global.window = {};
   global.document = {
     getElementById: (id) => (id === "quake-map" ? container : null),
     createElementNS: (_ns, tag) => El(tag),
     createElement: (tag) => El(tag),
   };
-  global.fetch = async (u) => ({ json: async () => JSON.parse(fs.readFileSync(path.join(FE, u), "utf8")) });
-  // map.js reads SCALE_CLASS from core.js. Lift the real declaration out rather
-  // than restating it here — a copy in the test would defeat the point of having
-  // deduplicated it, and this fails loudly if core.js ever drops it.
-  const core = fs.readFileSync(path.join(FE, "core.js"), "utf8");
-  const decl = core.match(/^const SCALE_CLASS = .*$/m);
-  assert.ok(decl, "core.js no longer declares SCALE_CLASS");
+  global.fetch = async (u) => ({ json: async () => JSON.parse(read(u)) });
+  global.performance = { now: () => now };
+  timers = [];
+  global.setInterval = (fn, ms) => { timers.push({ fn, ms, live: true }); return timers.length; };
+  global.clearInterval = (id) => { if (timers[id - 1]) timers[id - 1].live = false; };
+  // map.js reads these from core.js. Lift the real declarations out rather than restate
+  // them here: this fails loudly if core.js ever drops one.
+  const decls = ["SCALE_CLASS", "SCALE_LABEL"].map((n) => {
+    const m = read("core.js").match(new RegExp(`^const ${n} = .*$`, "m"));
+    assert.ok(m, `core.js no longer declares ${n}`);
+    return m[0].replace("const", "var");
+  });
   // eslint-disable-next-line no-eval
-  (0, eval)(decl[0].replace("const", "var") + "\n" + fs.readFileSync(path.join(FE, "map.js"), "utf8"));
-  return { container, QuakeMap: global.window.QuakeMap };
+  (0, eval)(decls.join("\n") + "\n" + read("map.js"));
+  return { container, map: global.window.QuakeMap };
 }
 
-const paths = (svg) => svg.children.filter((c) => c.tagName === "path");
-const painted = (svg) => paths(svg).filter((p) => p.attrs.class !== "pref").map((p) => p.attrs.class);
+let map, container, base, marks, waves, inset, home, epi;
+const parts = (c) => {
+  container = c;
+  [base, marks, waves, inset, home, epi] = c.children;
+};
+async function fresh(W, H) {
+  const l = load(W, H);
+  map = l.map;
+  await map.init("quake-map");
+  parts(l.container);
+}
+beforeEach(async () => { now = 0; await fresh(); });
 
-let ctx;
-test("builds both maps from the real geojson", async () => {
-  ctx = load();
-  await ctx.QuakeMap.init("quake-map");
-  const [mainSvg, insetWrap] = ctx.container.children;
-  ctx.mainSvg = mainSvg;
-  ctx.insetSvg = insetWrap.children[0];
-  assert.ok(paths(mainSvg).length >= 40, `only ${paths(mainSvg).length} prefectures on the main map`);
-  assert.ok(paths(ctx.insetSvg).length >= 1, "the Okinawa inset is empty");
-  for (const svg of [mainSvg, ctx.insetSvg]) {
-    const vb = svg.getAttribute("viewBox");
-    assert.match(vb, /^0 0 [\d.]+ [\d.]+$/, `bad viewBox: ${vb}`);
-    assert.ok(!vb.includes("NaN"));
+const land = () => base.children[0];
+const shapes = () => land().children.filter((p) => p.classList.contains("area"));
+const colour = (name) => shapes()[DATA.areas.findIndex((a) => a.n === name)].className;
+const coloured = () => shapes().filter((p) => p.className !== "area").length;
+const vb = (svg = base) => svg.getAttribute("viewBox").split(" ").map(Number);
+const labels = () => marks.children.map((g) => g.children[1].textContent);
+const px = (el) => [parseFloat(el.style.left), parseFloat(el.style.top)];
+const hidden = (el) => el.classList.contains("hidden");
+const insetEpi = () => inset.children.at(-1);
+// where a place falls on the screen, by the frame alone
+const at = (lat, lon) => {
+  const [x, y, w] = vb(), u = w / container.clientWidth;
+  return [((lon - 122) * Math.cos(37.5 * Math.PI / 180) - x) / u, (47 - lat - y) / u];
+};
+const near = (a, b, tol = 1) => assert.ok(Math.abs(a[0] - b[0]) < tol && Math.abs(a[1] - b[1]) < tol, `${a} is not ${b}`);
+const TOKYO = { lat: 35.69, lon: 139.69 };
+const IBARAKI = { latitude: 36.1, longitude: 140.0 };
+
+// ---- the map itself --------------------------------------------------------
+test("builds every area and the borders once from the real map file", () => {
+  assert.equal(shapes().length, DATA.areas.length);
+  assert.ok(shapes().every((p) => /^M[-\d. L MZ]+Z$/.test(p.getAttribute("d"))), "a broken outline");
+  const lines = land().children.filter((p) => p.classList.contains("mesh"));
+  assert.deepEqual(lines.map((p) => p.className), ["mesh mesh-area", "mesh mesh-coast", "mesh mesh-pref"]);
+  assert.ok(lines.every((p) => p.getAttribute("d").startsWith("M")));
+  assert.equal(inset.children[0].children[0].getAttribute("href"), "#qm-land", "the inset must reuse the paths, not copy them");
+  // the copies <use> makes have no ancestors: a rule that names one leaves Okinawa black
+  const css = read("style.css");
+  for (const c of ["", ".i1", ".i4", ".i7"]) assert.match(css, new RegExp(`(^|[}\\s])\\.area${c.replace(".", "\\.")} \\{ fill:`), c);
+  assert.doesNotMatch(css, /[^}\s] \.area[ .]/);
+});
+
+test("the label anchor of every area lies inside it", () => {
+  DATA.areas.filter((a) => a.n).forEach((a) => {
+    assert.equal(map.areaAt(a.c[1] / DATA.grid, a.c[0] / DATA.grid), a.n);
+  });
+});
+
+test("a missing map file leaves a map that does nothing", async () => {
+  const l = load();
+  global.fetch = async () => { throw new Error("offline"); };
+  await l.map.init("quake-map");
+  l.map.paint({ areas: [{ name: "石狩地方北部", scale: 40 }] });
+  l.map.setWave(null);
+  l.map.setRain([], BOX);
+  l.map.clearRain();
+  assert.equal(l.map.areaAt(TOKYO.lat, TOKYO.lon), "");
+  assert.equal(l.container.children.length, 0);
+});
+
+// ---- colours ---------------------------------------------------------------
+test("a report colours exactly the areas it names", () => {
+  map.paint({ areas: [{ name: "茨城県南部", scale: 50 }, { name: "東京都２３区", scale: 30 }], hypo: IBARAKI,
+              regions: [{ name: "茨城県", scale: 50 }, { name: "東京都", scale: 30 }] });
+  assert.equal(colour("茨城県南部"), "area i5s");
+  assert.equal(colour("東京都２３区"), "area i3");
+  assert.equal(coloured(), 2, "the prefecture colour spilled over its other areas");
+});
+
+test("a report without areas falls back to whole prefectures", () => {
+  map.paint({ areas: [], regions: [{ name: "茨城県", scale: 40 }], hypo: IBARAKI });
+  assert.equal(colour("茨城県北部"), "area i4");
+  assert.equal(colour("茨城県南部"), "area i4");
+  assert.equal(coloured(), 2);
+});
+
+test("the next report takes the last one's colours off", () => {
+  map.paint({ areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI });
+  map.paint({ areas: [{ name: "茨城県北部", scale: 30 }], hypo: IBARAKI });
+  assert.equal(colour("茨城県南部"), "area");
+  assert.equal(coloured(), 1);
+});
+
+test("malformed rows are survivable", () => {
+  map.paint({ areas: [null, { name: "不明", scale: 70 }, { name: "", scale: 10 }, { name: "茨城県南部", scale: -1 }, { name: 5, scale: 40 }],
+              hypo: {}, home: null });
+  assert.equal(coloured(), 0, "an unnamed row coloured the unnamed islands");
+  map.paint({ areas: null, regions: undefined, hypo: null });
+  map.paint(undefined);
+  map.paint({ hypo: { latitude: -200, longitude: -200 } });
+  assert.ok(hidden(epi) && hidden(insetEpi()), "coordinates outside Japan must hide the marker");
+  assert.ok(!base.getAttribute("viewBox").includes("NaN"));
+});
+
+// ---- the frame -------------------------------------------------------------
+test("the frame closes in on the quake and leaves the panel's side clear", () => {
+  map.paint({ whole: true });
+  const [, , wide] = vb();
+  map.paint({ areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI, insets: { right: 500 } });
+  assert.ok(vb()[2] < wide / 2, "not zoomed in");
+  const [x, y] = px(epi);
+  near([x, y], at(IBARAKI.latitude, IBARAKI.longitude));
+  assert.ok(x > 100 && x < 1036 - 100, `epicentre at ${x}, under the panel`);
+  assert.ok(!container.classList.contains("is-whole"));
+});
+
+test("on a 4:3 screen the whole country makes way for a quake the Okinawa inset would cover", () => {
+  container.clientWidth = 1024; container.clientHeight = 768;
+  Object.assign(inset, { offsetLeft: 12, offsetTop: 548, offsetWidth: 208, offsetHeight: 208 });
+  const amakusa = { whole: true, areas: [{ name: "熊本県天草・芦北", scale: 40 }], hypo: { latitude: 32.3, longitude: 129.9 } };
+  map.paint(amakusa);
+  assert.ok(px(epi)[0] > 220, "天草灘 lies under the inset");
+  assert.ok(at(43.3, 145.6)[0] < 1024, "根室 fell off the other side");
+  // …and only for that: moved over, the sea off 福島 would be under the panel (712 px on)
+  map.paint({ whole: true, areas: [{ name: "福島県浜通り", scale: 40 }], hypo: { latitude: 37.2, longitude: 141.9 } });
+  assert.ok(px(epi)[0] < 712 - 20, `福島県沖 at ${px(epi)[0]}, under the panel`);
+  map.paint({ whole: true, hypo: { latitude: 26.2, longitude: 127.7 } });
+  assert.ok(Math.abs(at(38.3, 137.75)[0] - 512) < 2, "an Okinawa quake is in the inset itself");
+  container.clientWidth = 1536; container.clientHeight = 864;
+  inset.offsetTop = 644;
+  map.paint(amakusa);
+  assert.ok(Math.abs(at(38.3, 137.75)[0] - 768) < 2, "there is room here: centred");
+});
+
+test("in portrait the panel growing and shrinking does not zoom the map in and out", () => {
+  container.clientWidth = 800; container.clientHeight = 1280;
+  const s = { areas: [{ name: "石川県能登", scale: 50 }], hypo: { latitude: 37.5, longitude: 137.2 }, session: 1 };
+  map.paint({ ...s, insets: { bottom: 460, top: 0 } });
+  const first = base.getAttribute("viewBox");
+  map.paint({ ...s, insets: { bottom: 400, top: 0 } });
+  assert.equal(base.getAttribute("viewBox"), first);
+  map.paint({ ...s, session: 2, insets: { bottom: 400, top: 0 } });
+  assert.notEqual(base.getAttribute("viewBox"), first, "the next takeover starts afresh");
+});
+
+test("a quake among remote islands is framed with land one can recognise", () => {
+  const seen = () => { const [x, y] = at(35.2, 140.1); return x > 0 && x < 1536 && y > 0 && y < 864; };     // 房総
+  map.paint({ areas: [{ name: "小笠原", scale: 40 }], hypo: { latitude: 27.0, longitude: 142.4 } });
+  assert.ok(seen());
+  map.paint({ areas: [{ name: "小笠原", scale: 40 }, { name: "東京都２３区", scale: 10 }], hypo: { latitude: 27.0, longitude: 142.4 } });
+  assert.ok(seen(), "an area that felt it too faintly to be framed does not count as land in sight");
+  const label = marks.children[0].children[1];
+  const [lx] = [(Number(label.getAttribute("x")) - vb()[0]) / (vb()[2] / 1536)];
+  assert.ok(Math.abs(lx - px(epi)[0]) < 60, "小笠原's 震度 belongs on 父島, not on 硫黄島");
+  map.paint({ areas: [{ name: "沖縄県与那国島", scale: 40 }], hypo: { latitude: 24.4, longitude: 123.0 } });
+  assert.ok(vb()[3] < 5, "石垣島 and 西表島 are in sight already");
+});
+
+test("in portrait the whole country stays clear of the panel below it", () => {
+  container.clientWidth = 800; container.clientHeight = 1280;
+  map.paint({ whole: true, insets: { bottom: 334, top: 360 } });
+  const [, kagoshima] = at(31.1, 130.6), [, wakkanai] = at(45.4, 141.7);
+  assert.ok(kagoshima < 1280 - 334 && wakkanai > 0, `${wakkanai}–${kagoshima}`);
+});
+
+test("one small quake is not zoomed in past recognition", () => {
+  map.paint({ areas: [{ name: "茨城県南部", scale: 10 }], hypo: IBARAKI });
+  const [, , w, h] = vb();
+  assert.ok(Math.min(w, h) >= 4.6 - 1e-3, `only ${Math.min(w, h)}° across`);
+});
+
+test("this city is in the frame only when asked for", () => {
+  const city = { lat: 33.59, lon: 130.4, name: "福岡" };
+  const s = { areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI };
+  map.paint({ ...s, home: { ...city, show: false } });
+  assert.ok(hidden(home));
+  map.paint({ ...s, home: { ...city, show: true } });
+  assert.ok(!hidden(home));
+  assert.equal(home.children[1].textContent, "福岡");
+  near(px(home), at(city.lat, city.lon));
+});
+
+test("within one takeover the frame only widens, and the next one starts afresh", () => {
+  const wide = { areas: [{ name: "茨城県南部", scale: 40 }, { name: "石狩地方南部", scale: 40 }], hypo: IBARAKI };
+  const tight = { areas: [{ name: "茨城県南部", scale: 40 }], hypo: IBARAKI };
+  map.paint({ ...wide, session: 1 });
+  const first = base.getAttribute("viewBox");
+  map.paint({ ...tight, session: 1 });
+  assert.equal(base.getAttribute("viewBox"), first, "a revised report made the map jump");
+  map.paint({ ...tight, session: 2 });
+  assert.ok(vb()[2] < Number(first.split(" ")[2]) * 0.7);
+});
+
+test("the whole-country view keeps an Okinawa quake in its inset", () => {
+  const naha = { latitude: 26.2, longitude: 127.7 };
+  map.paint({ areas: [{ name: "沖縄県本島中南部", scale: 40 }], hypo: naha, whole: true });
+  assert.ok(container.classList.contains("is-whole"));
+  assert.ok(hidden(epi) && !hidden(insetEpi()));
+  assert.ok(px(insetEpi()).every((v) => v > 0 && v < 100));
+  map.paint({ areas: [{ name: "沖縄県本島中南部", scale: 40 }], hypo: naha });     // zoomed in: the real place
+  assert.ok(!container.classList.contains("is-whole"));
+  assert.ok(!hidden(epi) && hidden(insetEpi()));
+  near(px(epi), at(naha.latitude, naha.longitude));
+});
+
+test("an epicentre beyond the frame is pinned to its edge, not lost", () => {
+  map.paint({ hypo: { latitude: 21.5, longitude: 150 }, whole: true });
+  const [x, y] = px(epi);
+  assert.ok(!hidden(epi));
+  assert.ok(x >= 0 && x <= 1536 && y >= 0 && y <= 864, `${x},${y}`);
+});
+
+test("a hidden overlay (no size) is framed once it has one", async () => {
+  await fresh(0, 0);
+  map.paint({ areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI });
+  assert.equal(base.getAttribute("viewBox"), null);
+  container.clientWidth = 1024; container.clientHeight = 768;
+  map.paint({ areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI });
+  assert.equal(vb().length, 4);
+});
+
+// ---- labels ----------------------------------------------------------------
+test("areas carry their 震度, strongest first, never on top of each other", () => {
+  const areas = DATA.areas.filter((a) => a.n).map((a, i) => ({ name: a.n, scale: [30, 40, 45][i % 3] }));
+  for (const [W, H] of [[1536, 864], [1024, 768], [800, 1280]]) {
+    container.clientWidth = W; container.clientHeight = H;
+    map.paint({ areas, whole: true });
+    const u = vb()[2] / W;
+    const rects = marks.children.map((g) => ["x", "y", "width", "height"].map((k) => Number(g.children[0].getAttribute(k)) / u));
+    assert.ok(rects.length > 15, `only ${rects.length} labels at ${W}x${H}`);
+    rects.forEach((a, i) => rects.slice(i + 1).forEach((b) => {
+      assert.ok(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1], "two labels overlap");
+    }));
+    assert.equal(labels()[0], "5弱");
   }
-  assert.ok(paths(mainSvg).every((p) => (p.attrs.d || "").startsWith("M") && !p.attrs.d.includes("NaN")));
 });
 
-test("a 551 prefecture name colours the map and places the epicentre", () => {
-  ctx.QuakeMap.paint([{ name: "東京都", scale: 50, label: "5強" }], { latitude: 35.5, longitude: 139.8 });
-  assert.deepEqual(painted(ctx.mainSvg), ["pref i5s"]);
-  assert.equal(ctx.mainSvg.lastChild.style.display, "");
+test("the ✕ never covers the 震度 of the area it lies in", () => {
+  const a = DATA.areas.find((x) => x.n === "茨城県南部");
+  for (const d of [-0.1, 0, 0.1]) {
+    map.paint({ areas: [{ name: a.n, scale: 50 }], hypo: { latitude: a.c[1] / DATA.grid + d, longitude: a.c[0] / DATA.grid } });
+    assert.deepEqual(labels(), ["5強"]);
+    const u = vb()[2] / 1536, r = marks.children[0].children[0];
+    const top = (Number(r.getAttribute("y")) - vb()[1]) / u, bottom = top + Number(r.getAttribute("height")) / u;
+    const y = px(epi)[1];
+    assert.ok(bottom <= y - 16 || top >= y + 16, `label ${top}–${bottom}, ✕ at ${y}`);
+  }
 });
 
-test("EEW names arrive without the 県/府/都 suffix and must still match", () => {
-  ctx.QuakeMap.paint([{ name: "大阪", scale: 40, label: "4" }, { name: "岩手", scale: 30, label: "3" }], null);
-  assert.equal(painted(ctx.mainSvg).length, 2);
+test("an identical report writes nothing to the map again", () => {
+  const s = { areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI, session: 1 };
+  map.paint(s);
+  const kept = marks.children[0];
+  writes = 0;
+  map.paint({ ...s, areas: [...s.areas] });
+  assert.equal(marks.children[0], kept, "labels were rebuilt");
+  assert.ok(writes <= 4, `${writes} attribute writes for a report that changed nothing`);   // the idle wave paths
 });
 
-test("JMA's four Hokkaido regions collapse onto one shape, strongest wins", () => {
-  ctx.QuakeMap.paint([
-    { name: "北海道道央", scale: 55, label: "6弱" },
-    { name: "北海道道東", scale: 30, label: "3" },
-  ], null);
-  const hk = painted(ctx.mainSvg);
-  assert.equal(hk.length, 1, "Hokkaido painted more than once");
-  assert.match(hk[0], /i6w/, "the weaker region overwrote the stronger one");
+// ---- which area is this ----------------------------------------------------
+test("areaAt names the 細分区域 of each of the dashboard's cities", () => {
+  assert.equal(map.areaAt(TOKYO.lat, TOKYO.lon), "東京都２３区");
+  assert.equal(map.areaAt(43.06, 141.35), "石狩地方中部");
+  assert.equal(map.areaAt(34.69, 135.5), "大阪府北部");
+  assert.equal(map.areaAt(26.21, 127.68), "沖縄県本島中南部");
+  assert.equal(map.areaAt(30, 145), "", "open sea");
 });
 
-test("Okinawa quakes go to the inset, not the main map", () => {
-  ctx.QuakeMap.paint([{ name: "沖縄県", scale: 40, label: "4" }], { latitude: 26.2, longitude: 127.7 });
-  assert.ok(painted(ctx.insetSvg).length >= 1);
-  assert.equal(ctx.insetSvg.lastChild.style.display, "");
-  assert.equal(ctx.mainSvg.lastChild.style.display, "none");
+// ---- waves -----------------------------------------------------------------
+const WAVE = { lat: 36.1, lon: 140.0, km: [0, 100, 200], p: [2, 16, 30], s: [4, 28, 52], started: 0 };
+const fronts = () => waves.children.map((p) => p.getAttribute("d"));
+test("the fronts grow with the clock and stop once they have left", () => {
+  map.paint({ areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI });
+  now = 1000;
+  map.setWave(WAVE);
+  assert.deepEqual(fronts(), ["", ""], "nothing has reached the surface yet");
+  const [timer] = timers.filter((x) => x.live);
+  assert.ok(timer.ms >= 250, "the wave timer must stay slow enough for a tablet");
+  writes = 0;
+  now = 16000;
+  timer.fn();
+  assert.ok(writes <= 4, "a wave step touched more than its own two paths");
+  const [s, p] = fronts();
+  const south = (d) => Math.max(...d.match(/[-\d.]+ [-\d.]+/g).map((c) => Number(c.split(" ")[1]))) - (47 - 36.1);
+  assert.ok(Math.abs(south(p) * 111.19 - 100) < 1, "P should be 100 km out");
+  assert.ok(Math.abs(south(s) * 111.19 - 50) < 1, "S should be 50 km out");
+  now = 60000;
+  timer.fn();
+  assert.deepEqual(fronts(), ["", ""]);
+  assert.equal(timers.filter((x) => x.live).length, 0, "the timer outlived the waves");
 });
 
-test("an epicentre west of the inset's own bbox is clamped into it", () => {
-  // 与那国島近海 sits west of the westernmost island; it must still be visible
-  ctx.QuakeMap.paint([], { latitude: 24.0, longitude: 121.0 });
-  assert.equal(ctx.insetSvg.lastChild.style.display, "");
-  assert.ok(!ctx.insetSvg.lastChild.attrs.transform.includes("NaN"));
-});
-
-test("coordinates outside Japan hide the marker instead of drawing it off-map", () => {
-  ctx.QuakeMap.paint([], { latitude: -200, longitude: -200 });
-  assert.equal(ctx.mainSvg.lastChild.style.display, "none");
-  assert.equal(ctx.insetSvg.lastChild.style.display, "none");
-});
-
-test("malformed region rows are survivable", () => {
-  ctx.QuakeMap.paint([{ name: "不明県", scale: 70 }, { name: "", scale: 10 }, { name: "東京都", scale: -1 }], {});
-  ctx.QuakeMap.paint(null, undefined);
-  ctx.QuakeMap.paint([], null);
+test("setWave(null) and unusable waves leave no timer behind", () => {
+  map.setWave(WAVE);
+  map.setWave(null);
+  map.setWave({ ...WAVE, lat: undefined });
+  map.setWave({ ...WAVE, s: null });
+  assert.equal(timers.filter((x) => x.live).length, 0);
 });
 
 // ---- rain outlook ----------------------------------------------------------
-const FRAMES = [0, 1, 2].map((i) => ({ time: `2026-11-22T2${i}:00:00+09:00`, coarse: i === 2,
+const FRAMES = [0, 1, 2].map((i) => ({ time: `2026-11-22T2${i}:00:00+09:00`,
                                        image: `/api/radar/outlook/immed/20261122110000/2026112212${i}000.png` }));
 const BOX = [122, 23.5, 149.5, 46.5];   // radar.QUAKE_BOX: lon W, lat S, lon E, lat N
-const rainOf = (svg) => svg.children.filter((c) => c.attrs.class === "rain");
-const frameShown = (svg) => rainOf(svg)[0].children.map((g) => g.style.display !== "none");
-const num = (el, k) => parseFloat(el.attrs[k]);
+const layers = () => land().children.filter((c) => c.classList.contains("rain"));
+const images = () => layers()[0].children;
+const shownFrames = () => images().map((g) => g.style.display !== "none");
+const num = (el, k) => parseFloat(el.getAttribute(k));
 
-test("setRain lays one group per frame on both maps, above the fills and below the epicentre", () => {
-  ctx.QuakeMap.paint([{ name: "東京都", scale: 50, label: "5強" }], { latitude: 35.69, longitude: 139.69 });
-  ctx.QuakeMap.setRain(FRAMES, BOX);
-  for (const svg of [ctx.mainSvg, ctx.insetSvg]) {
-    const roots = rainOf(svg);
-    assert.equal(roots.length, 1);
-    assert.equal(svg.lastChild.attrs.class, "epi", "the epicentre marker must stay on top");
-    assert.equal(svg.children.at(-3), roots[0], "rain belongs right under the epicentre");
-    assert.ok(svg.children.indexOf(roots[0]) > svg.children.indexOf(paths(svg).at(-1)), "rain under the 震度 fills");
-    assert.equal(roots[0].attrs.viewBox, svg.attrs.viewBox, "the rain is clipped to the map's own frame");
-    const groups = roots[0].children;
-    assert.equal(groups.length, FRAMES.length);
-    groups.forEach((g, i) => {
-      assert.equal(g.children.length, 1, "one stitched image per frame, not a tile grid");
-      const [img] = g.children;
-      assert.equal(img.tagName, "image");
-      assert.equal(img.attrs.href, undefined, "no image is fetched before its frame is asked for");
-      assert.equal(img._src, FRAMES[i].image);
-      assert.equal(img.attrs.preserveAspectRatio, "none");
-    });
-    assert.deepEqual(frameShown(svg), [true, false, false], "only the first frame is visible");
-  }
+test("setRain lays one image per frame over the fills and under every border", () => {
+  map.setRain(FRAMES, BOX);
+  assert.equal(layers().length, 1);
+  const kinds = land().children.map((c) => c.className.split(" ")[0]);
+  assert.deepEqual([...new Set(kinds)], ["area", "rain", "mesh"]);
+  images().forEach((img, i) => {
+    assert.equal(img.tagName, "image");
+    assert.equal(img.getAttribute("href"), null, "no image is fetched before its frame is asked for");
+    assert.equal(img._src, FRAMES[i].image);
+    assert.equal(img.getAttribute("preserveAspectRatio"), "none");
+  });
+  assert.deepEqual(shownFrames(), [true, false, false]);
 });
 
-test("the image covers each map's whole frame", () => {
+// The backend puts the rain on a plain lon/lat grid over BOX (tests/test_radar.py checks
+// that), so a point's place in the image is linear in lon and lat — and must land where
+// the map puts the epicentre.
+test("the rain lines up with the map", () => {
   const py = fs.readFileSync(path.join(FE, "..", "backend", "radar.py"), "utf8");
   assert.deepEqual(py.match(/^QUAKE_BOX = \(([^)]*)\)/m)[1].split(",").map(Number), BOX, "BOX is not radar.QUAKE_BOX");
-  for (const svg of [ctx.mainSvg, ctx.insetSvg]) {
-    const [, , W, H] = svg.attrs.viewBox.split(" ").map(Number);
-    const [img] = rainOf(svg)[0].children[0].children;
-    assert.ok(num(img, "x") <= 0 && num(img, "y") <= 0);
-    assert.ok(num(img, "x") + num(img, "width") >= W && num(img, "y") + num(img, "height") >= H);
+  map.setRain(FRAMES, BOX);
+  const [img] = images();
+  for (const [lat, lon] of [[35.69, 139.69], [43.06, 141.35], [31.6, 130.56]]) {
+    map.paint({ hypo: { latitude: lat, longitude: lon }, whole: true });
+    const [x, y, w] = vb(), u = w / container.clientWidth;
+    const ix = num(img, "x") + (lon - BOX[0]) / (BOX[2] - BOX[0]) * num(img, "width");
+    const iy = num(img, "y") + (BOX[3] - lat) / (BOX[3] - BOX[1]) * num(img, "height");
+    near([(ix - x) / u, (iy - y) / u], px(epi), 0.2);
   }
+  // and covers all of the land
+  const all = DATA.areas.map((a) => [a.c[0] / DATA.grid, a.c[1] / DATA.grid]);
+  assert.ok(all.every(([lon, lat]) => lon > BOX[0] && lon < BOX[2] && lat > BOX[1] && lat < BOX[3]));
 });
 
-// The backend puts the rain on a plain lon/lat grid over BOX (tests/test_radar.py
-// checks that), so a point's place in the image is linear in lon and lat — and
-// must land where the map's projection puts it (the epicentre marker).
-function checkPlacement(svg, lat, lon) {
-  ctx.QuakeMap.paint([], { latitude: lat, longitude: lon });
-  const [ex, ey] = svg.lastChild.attrs.transform.match(/[-\d.]+/g).map(Number);
-  const [img] = rainOf(svg)[0].children[0].children;
-  const px = num(img, "x") + (lon - BOX[0]) / (BOX[2] - BOX[0]) * num(img, "width");
-  const py = num(img, "y") + (BOX[3] - lat) / (BOX[3] - BOX[1]) * num(img, "height");
-  // only the marker's 2-decimal rounding is left
-  assert.ok(Math.abs(px - ex) < 0.01 && Math.abs(py - ey) < 0.01, `image puts it at ${px},${py}, map at ${ex},${ey}`);
-}
-
-test("the image is placed by its corners, so it lines up with the map (main)", () => {
-  checkPlacement(ctx.mainSvg, 35.69, 139.69);   // 東京
-  checkPlacement(ctx.mainSvg, 43.06, 141.35);   // 札幌, far from the projection's mean latitude
-  checkPlacement(ctx.mainSvg, 31.6, 130.56);    // 鹿児島
+test("showRain shows exactly one frame", () => {
+  map.setRain(FRAMES, BOX);
+  map.showRain(2);
+  assert.deepEqual(shownFrames(), [false, false, true]);
+  map.showRain(0);
+  assert.deepEqual(shownFrames(), [true, false, false]);
 });
 
-test("the image is placed by its corners, so it lines up with the map (Okinawa inset)", () => {
-  checkPlacement(ctx.insetSvg, 26.21, 127.68);  // 那覇
-});
-
-test("showRain shows exactly one frame, on both maps", () => {
-  ctx.QuakeMap.showRain(2);
-  assert.deepEqual(frameShown(ctx.mainSvg), [false, false, true]);
-  assert.deepEqual(frameShown(ctx.insetSvg), [false, false, true]);
-  ctx.QuakeMap.showRain(0);
-  assert.deepEqual(frameShown(ctx.mainSvg), [true, false, false]);
-});
-
-// JMA's <1 mm/h colour is near-white: the borders are drawn again over the rain,
-// unfilled (no 震度 class), and go away with it.
-const outlineOf = (svg) => svg.children.filter((c) => c.attrs.class === "rain-outline");
-test("prefecture borders are redrawn above the rain, below the epicentre", () => {
-  for (const svg of [ctx.mainSvg, ctx.insetSvg]) {
-    const [ol] = outlineOf(svg);
-    assert.ok(ol, "no outline layer");
-    assert.equal(svg.children.at(-2), ol);
-    assert.ok(svg.children.indexOf(ol) > svg.children.indexOf(rainOf(svg)[0]));
-    const ds = paths(svg).map((p) => p.attrs.d);
-    assert.deepEqual(ol.children.map((o) => o.attrs.d), ds, "one border per prefecture shape");
-    assert.ok(ol.children.every((o) => o.attrs.class === undefined), "a copied 震度 class would cover the rain");
-    assert.ok(ol.children.every((o) => o.style.display !== "none"), "showRain hid borders as if they were frames");
-  }
-});
-
-// Fire every image's load (or error) the way the browser would.
-const fire = (imgs, ev = "onload") => imgs.forEach((i) => i[ev]());
-const frameImgs = (i) => [ctx.mainSvg, ctx.insetSvg].flatMap((svg) => rainOf(svg)[0].children[i].children);
-test("loadRain fetches one frame at a time, on both maps, and settles when its images have", async () => {
-  ctx.QuakeMap.setRain(FRAMES, BOX);
+const tick = () => new Promise((r) => setImmediate(r));
+test("loadRain fetches one frame at a time and settles when it has loaded or failed", async () => {
+  map.setRain(FRAMES, BOX);
   let settled = false;
-  const p = ctx.QuakeMap.loadRain(1);
+  const p = map.loadRain(1);
   p.then(() => { settled = true; });
-  assert.ok(frameImgs(1).every((i) => i.attrs.href === i._src), "frame 1 not asked on both maps");
-  assert.ok([0, 2].every((k) => frameImgs(k).every((i) => i.attrs.href === undefined)), "other frames fetched too");
-  assert.equal(ctx.QuakeMap.loadRain(1), p, "asked twice, fetched twice");
-  const [bad, ...rest] = frameImgs(1);
-  bad.onerror();
-  fire(rest.slice(1));
-  await new Promise((r) => setImmediate(r));
-  assert.equal(settled, false, "settled with an image still loading");
-  fire(rest.slice(0, 1));
+  assert.deepEqual(images().map((i) => i.getAttribute("href")), [null, FRAMES[1].image, null]);
+  assert.equal(map.loadRain(1), p, "asked twice, fetched twice");
+  await tick();
+  assert.equal(settled, false, "settled with its image still loading");
+  images()[1].onload();
   await p;
-  assert.equal(bad.style.visibility, "hidden", "a failed image shows as a broken one");
-  assert.ok(rest.every((i) => i.style.visibility !== "hidden"));
-  await ctx.QuakeMap.loadRain(99);              // out of range: nothing to wait for
+  const bad = map.loadRain(2);
+  images()[2].onerror();
+  await bad;
+  assert.equal(images()[2].style.visibility, "hidden", "a failed image shows as a broken one");
+  await map.loadRain(99);                       // out of range: nothing to wait for
 });
 
-test("setRain again replaces the layers, clearRain removes them", () => {
-  ctx.QuakeMap.setRain(FRAMES.slice(0, 2), BOX);
-  ctx.QuakeMap.loadRain(0);
-  const old = frameImgs(0);
-  ctx.QuakeMap.setRain(FRAMES, BOX);
-  assert.ok(old.every((i) => i.attrs.href === undefined), "a replaced layer's images keep loading");
-  assert.equal(rainOf(ctx.mainSvg).length, 1, "layers stacked");
-  assert.equal(rainOf(ctx.insetSvg).length, 1);
-  assert.equal(outlineOf(ctx.mainSvg).length, 1, "outlines stacked");
-  ctx.QuakeMap.loadRain(2);
-  const cur = frameImgs(2);
-  ctx.QuakeMap.clearRain();
-  assert.ok(cur.every((i) => i.attrs.href === undefined), "detached images keep loading: drop their href");
-  assert.equal(rainOf(ctx.mainSvg).length, 0);
-  assert.equal(rainOf(ctx.insetSvg).length, 0);
-  assert.equal(outlineOf(ctx.mainSvg).length, 0);
-  assert.equal(outlineOf(ctx.insetSvg).length, 0);
-  assert.equal(ctx.mainSvg.lastChild.attrs.class, "epi");
-  ctx.QuakeMap.clearRain();                     // twice is harmless
+test("setRain again replaces the layer, clearRain removes it", () => {
+  map.setRain(FRAMES.slice(0, 2), BOX);
+  map.loadRain(0);
+  const [old] = images();
+  map.setRain(FRAMES, BOX);
+  assert.equal(old.getAttribute("href"), null, "a replaced image keeps loading");
+  assert.equal(layers().length, 1, "layers stacked");
+  map.loadRain(2);
+  const cur = images()[2];
+  map.clearRain();
+  assert.equal(cur.getAttribute("href"), null, "a detached image keeps loading: drop its href");
+  assert.equal(layers().length, 0);
+  map.clearRain();                              // twice is harmless
 });
 
-test("rain asked for before the map has loaded is laid once it has", async () => {
-  const fresh = load();
-  fresh.QuakeMap.setRain(FRAMES, BOX);
-  fresh.QuakeMap.showRain(1);
+test("what is asked for before the map has loaded happens once it has", async () => {
+  const l = load();
+  l.map.paint({ areas: [{ name: "茨城県南部", scale: 50 }], hypo: IBARAKI });
+  l.map.setWave(WAVE);
+  l.map.setRain(FRAMES, BOX);
+  l.map.showRain(1);
   let loaded = false;
-  fresh.QuakeMap.loadRain(1).then(() => { loaded = true; });
-  await fresh.QuakeMap.init("quake-map");
-  const [mainSvg, insetWrap] = fresh.container.children;
-  assert.equal(rainOf(mainSvg)[0].children.length, FRAMES.length);
-  assert.deepEqual(frameShown(insetWrap.children[0]), [false, true, false]);
-  // the frame asked for early is fetched once the map exists, and its wait ends then
-  const imgs = [mainSvg, insetWrap.children[0]].flatMap((svg) => rainOf(svg)[0].children[1].children);
-  assert.ok(imgs.length && imgs.every((i) => i.attrs.href === i._src));
-  assert.ok(rainOf(mainSvg)[0].children[0].children.every((i) => i.attrs.href === undefined));
-  await new Promise((r) => setImmediate(r));
+  l.map.loadRain(1).then(() => { loaded = true; });
+  await l.map.init("quake-map");
+  parts(l.container);
+  assert.deepEqual(container.fired, ["mapready"], "quake.js waits for it to name this city's area");
+  assert.equal(colour("茨城県南部"), "area i5s");
+  assert.equal(timers.filter((x) => x.live).length, 1);
+  assert.deepEqual(shownFrames(), [false, true, false]);
+  assert.deepEqual(images().map((i) => i.getAttribute("href")), [null, FRAMES[1].image, null]);
+  await tick();
   assert.equal(loaded, false);
-  fire(imgs);
-  await new Promise((r) => setImmediate(r));
+  images()[1].onload();
+  await tick();
   assert.equal(loaded, true);
 });

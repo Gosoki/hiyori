@@ -1,325 +1,426 @@
-// Lightweight self-drawn Japan map (SVG). Loaded once at startup; afterwards it
-// is static — only fills/epicenter update when an earthquake arrives.
+// The quake screen's map: Japan by 地震情報／細分区域, the ~190 areas a 震度速報 names
+// (japan.map.json, built by tools/build_map.py from 気象庁's own shapes).
 //
-// To avoid wasting screen space (Japan runs on a long SW→NE diagonal and Okinawa
-// trails far to the southwest), we split into two maps like 気象庁/pro quake maps:
-//   - main islands (Hokkaido〜Kyushu) enlarged to fill the screen, right-aligned
-//   - Okinawa (沖縄県) in a small inset box, bottom-left
+// It frames itself on the shaken areas, the epicentre and this tablet's city, inside
+// whatever the panels leave free. The whole-country view (🗾 browse) keeps Okinawa in
+// an inset, since it trails far off to the southwest.
+//
+// Built for a tablet that may have no GPU: the coloured map is drawn once per report,
+// and what moves lies above it — the wave fronts in a layer of their own, the
+// epicentre's pulse as an HTML element the compositor animates by itself.
 (function () {
   "use strict";
-  // Reads SCALE_CLASS from core.js — index.html loads core.js first (see the
-  // comment on the script tags; load order is the contract for these files).
+  // Reads SCALE_CLASS and SCALE_LABEL from core.js, which index.html loads first.
   const NS = "http://www.w3.org/2000/svg";
-  // Southwest island chain (Okinawa + Amami + Tokara, south of ~30°N and west of
-  // ~132°E) -> Okinawa inset. Far-southeast remote islets (小笠原 etc.) are dropped
-  // so the main map compacts to Kyushu〜Hokkaido and fills the frame.
-  const NANSEI_LAT = 30, NANSEI_LON = 132;
+  const KX = Math.cos(37.5 * Math.PI / 180);         // one plate-carrée for the whole map
+  const X = (lon) => (lon - 122) * KX, Y = (lat) => 47 - lat;     // map units: degrees of latitude
+  const box = (w, s, e, n) => ({ x0: X(w), y0: Y(n), x1: X(e), y1: Y(s) });
+  const WHOLE = box(129.3, 30.8, 146.2, 45.8);       // Kyushu to Hokkaido
+  const OKINAWA = box(122.6, 23.9, 131.6, 30.1);     // the inset
+  const MIN_SPAN = 4.6;                              // degrees across at the closest: always recognisable as Japan
+  const KM_PER_DEG = 111.19;
 
-  let mainPaths = {}, insetPaths = {};
-  let mainEpi = null, insetEpi = null;
-  let projMain = null, projInset = null;
-  let boxMain = null, boxInset = null;
-  let mainSvg = null, insetSvg = null;
-  let ready = false, pending = null;
-  // Rain outlook laid over both maps (quake.js runs the loop): the frames asked
-  // for, and the one nested <svg class="rain"> per map holding a <g> per frame.
-  let rain = null, rainIdx = 0, rainRoots = [];
-  // Frames load one at a time (loadRain): all at once would hold the browser's few
-  // connections to this host for as long as JMA is slow, and the quake screen's own
-  // requests would queue behind them.
-  let rainLoads = [];   // per frame, once asked: Promise settled when its image (both maps) has
-  let rainWaits = [];   // asked before the map was built: resolvers, run once it is
+  let ready = false, state = {};
+  let container = null, base = null, marks = null, waves = null, inset = null, insetWrap = null;
+  let areas = [];              // [{name, pref, x, y, el, rings, big}]
+  let arcs = [];               // [[x, y, …]] in map units
+  let lines = {};              // the border meshes: {area, coast, pref} → <path>
+  let epi = null, insetEpi = null, home = null;      // HTML markers
+  let view = null;             // {u: map units per px, x, y: top-left corner, W, H: px}
+  let held = null;             // {session, box, pad}: a takeover's frame only ever widens
+  let drawn = "";              // the frame and epicentre the labels were last written for; "" = write them again
+
+  const svgEl = (tag, attrs, parent) => {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs || {}) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  };
+  const div = (cls, parent) => {
+    const e = document.createElement("div");
+    e.className = cls;
+    if (parent) parent.appendChild(e);
+    return e;
+  };
 
   async function init(containerId) {
-    const container = document.getElementById(containerId);
+    container = document.getElementById(containerId);
     if (!container) return;
-    let geo;
     try {
-      geo = await (await fetch("japan.geo.json")).json();
+      build(await (await fetch("japan.map.json")).json());
     } catch (_) {
       return;   // map is optional; the info panel still works without it
     }
+    ready = true;
+    paint(state);
+    if (rain) buildRain();
+    if (waveOn) startWave();
+    if (window.addEventListener) window.addEventListener("resize", () => { if (view) frame(); });
+    container.dispatchEvent(new Event("mapready"));    // areaAt() answers from here on
+  }
 
-    // Split each prefecture's polygons: SW island chain -> inset, rest -> main.
-    const mainFeats = [], insetFeats = [];
-    ((geo && geo.features) || []).forEach((f) => {
-      if (!f || !f.geometry || !Array.isArray(f.geometry.coordinates)) return;
-      const mainPolys = [], insetPolys = [];
-      f.geometry.coordinates.forEach((poly) => {
-        if (!Array.isArray(poly) || !Array.isArray(poly[0])) return;
-        let maxLat = -Infinity, minLon = Infinity;
-        poly[0].forEach((p) => { if (p[1] > maxLat) maxLat = p[1]; if (p[0] < minLon) minLon = p[0]; });
-        const south = maxLat < NANSEI_LAT;
-        if (south && minLon < NANSEI_LON) insetPolys.push(poly);   // SW chain -> inset
-        else if (!south) mainPolys.push(poly);                     // mainland -> main
-        // else: far-southeast remote islets (小笠原) -> dropped
-      });
-      if (mainPolys.length) mainFeats.push(feat(f, mainPolys));
-      if (insetPolys.length) insetFeats.push(feat(f, insetPolys));
+  function build(data) {
+    arcs = data.arcs.map((d) => {
+      const out = [];
+      let x = 0, y = 0;
+      for (let i = 0; i < d.length; i += 2) {
+        x += d[i]; y += d[i + 1];
+        out.push(+X(x / data.grid).toFixed(3), +Y(y / data.grid).toFixed(3));
+      }
+      return out;
     });
-
-    if (!mainFeats.length || !insetFeats.length) return;   // empty bbox -> NaN viewBox; skip the map
-    boxMain = bbox(mainFeats);
-    boxMain.minLat = Math.max(boxMain.minLat, 30.0);   // fill the bottom with Kyushu (a bit of ocean margin below)
-    boxMain.maxLat += 0.5;                             // small breathing margin above Hokkaido
-    boxInset = pad(bbox(insetFeats), 0.04);            // tight margin so the islands fill the inset
-    projMain = makeProject(boxMain);
-    projInset = makeProject(boxInset);
+    // who uses each arc: one area = coast, two = a border between them
+    const users = arcs.map(() => []);
+    data.areas.forEach((a, i) => a.r.forEach((ring) => ring.forEach((id) => users[id < 0 ? ~id : id].push(i))));
 
     container.innerHTML = "";
-
-    mainSvg = buildSvg(mainFeats, projMain, boxMain, "xMidYMid meet");
-    mainSvg.classList.add("japan-svg", "japan-main");
-    mainPaths = mainSvg._paths;
-    mainEpi = mainSvg._epi;
-    container.appendChild(mainSvg);
-
-    insetSvg = buildSvg(insetFeats, projInset, boxInset, "xMidYMid meet");
-    insetSvg.classList.add("japan-svg");
-    insetPaths = insetSvg._paths;
-    insetEpi = insetSvg._epi;
-    const insetWrap = document.createElement("div");
-    insetWrap.className = "okinawa-inset";
-    const label = document.createElement("div");
-    label.className = "okinawa-label";
-    label.textContent = "沖縄";
-    insetWrap.appendChild(insetSvg);
-    insetWrap.appendChild(label);
-    container.appendChild(insetWrap);
-
-    ready = true;
-    if (pending) { const p = pending; pending = null; paint(p.regions, p.hypo); }
-    if (rain) buildRain();
-  }
-
-  function bbox(feats) {
-    let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
-    feats.forEach((f) => f.geometry.coordinates.forEach((poly) => poly.forEach((ring) =>
-      ring.forEach(([lon, lat]) => {
-        if (lon < minLon) minLon = lon; if (lon > maxLon) maxLon = lon;
-        if (lat < minLat) minLat = lat; if (lat > maxLat) maxLat = lat;
-      })
-    )));
-    return { minLon, minLat, maxLon, maxLat };
-  }
-
-  function feat(f, polys) {
-    return { properties: f.properties, geometry: { type: "MultiPolygon", coordinates: polys } };
-  }
-
-  function pad(b, frac) {
-    const dlon = (b.maxLon - b.minLon) * frac, dlat = (b.maxLat - b.minLat) * frac;
-    return { minLon: b.minLon - dlon, maxLon: b.maxLon + dlon, minLat: b.minLat - dlat, maxLat: b.maxLat + dlat };
-  }
-
-  function makeProject(b) {
-    const kx = Math.cos(((b.minLat + b.maxLat) / 2) * Math.PI / 180);
-    return (lon, lat) => [(lon - b.minLon) * kx, (b.maxLat - lat)];
-  }
-
-  function buildSvg(feats, project, b, par) {
-    const kx = Math.cos(((b.minLat + b.maxLat) / 2) * Math.PI / 180);
-    const W = (b.maxLon - b.minLon) * kx, H = (b.maxLat - b.minLat);
-    const svg = document.createElementNS(NS, "svg");
-    svg.setAttribute("viewBox", `0 0 ${W.toFixed(3)} ${H.toFixed(3)}`);
-    svg.setAttribute("preserveAspectRatio", par);
-
-    const paths = {};
-    feats.forEach((f) => {
-      const name = (f.properties && f.properties.nam_ja) || "";
-      if (!name) return;   // unnamed feature can't be matched to a 震度 anyway
-      const path = document.createElementNS(NS, "path");
-      path.setAttribute("d", buildPath(f.geometry.coordinates, project));
-      path.setAttribute("class", "pref");
-      svg.appendChild(path);
-      paths[name] = path;
-      // P2P EEW pref names come WITHOUT the 県/府/都 suffix (e.g. 岩手, 大阪) while
-      // the geojson uses 岩手県/大阪府 — register a stripped alias so EEW coloring works
-      paths[name.replace(/[県府都]$/, "")] = path;
-    });
-
-    svg.appendChild(makeEpi(W));
-    svg._paths = paths;
-    svg._epi = svg.lastChild;
-    return svg;
-  }
-
-  function buildPath(coords, project) {
-    const parts = [];
-    coords.forEach((poly) => poly.forEach((ring) => {
-      const d = ring.map(([lon, lat]) => {
-        const [x, y] = project(lon, lat);
-        return `${x.toFixed(2)} ${y.toFixed(2)}`;
-      });
-      parts.push("M" + d.join("L") + "Z");
+    base = svgEl("svg", { class: "qm qm-base" }, container);
+    const g = svgEl("g", { id: "qm-land" }, base);
+    areas = data.areas.map((a) => ({
+      name: a.n, pref: data.prefs[a.p], x: X(a.c[0] / data.grid), y: Y(a.c[1] / data.grid), rings: a.r,
+      el: svgEl("path", { class: "area", d: a.r.map((r) => "M" + points(r) + "Z").join("") }, g),
     }));
-    return parts.join("");
-  }
-
-  // Epicenter marker (pulsing ring + ✕), sized relative to this map's viewBox.
-  function makeEpi(W) {
-    const u = W / 26;
-    const g = document.createElementNS(NS, "g");
-    g.setAttribute("class", "epi");
-    g.style.display = "none";
-    const ring = document.createElementNS(NS, "circle");
-    ring.setAttribute("class", "epi-ring");
-    ring.setAttribute("cx", "0"); ring.setAttribute("cy", "0");
-    ring.setAttribute("r", (u * 0.9).toFixed(3));
-    ring.setAttribute("stroke-width", (u * 0.22).toFixed(3));
-    g.appendChild(ring);
-    const a = u * 0.55, sw = (u * 0.26).toFixed(3);   // ✕ arms (smaller than the pulse ring)
-    [[-a, -a, a, a], [-a, a, a, -a]].forEach(([x1, y1, x2, y2]) => {
-      const l = document.createElementNS(NS, "line");
-      l.setAttribute("class", "epi-x");
-      l.setAttribute("x1", x1.toFixed(3)); l.setAttribute("y1", y1.toFixed(3));
-      l.setAttribute("x2", x2.toFixed(3)); l.setAttribute("y2", y2.toFixed(3));
-      l.setAttribute("stroke-width", sw);
-      g.appendChild(l);
+    // big enough to be told apart on the screen: what makes a frame recognisable
+    areas.forEach((a) => {
+      const p = ringCoords(a.rings[0]), xs = p.filter((_, i) => !(i % 2)), ys = p.filter((_, i) => i % 2);
+      a.big = Math.max(...xs) - Math.min(...xs) + Math.max(...ys) - Math.min(...ys) > 0.45;
     });
-    return g;
+    const mesh = { area: "", coast: "", pref: "" };
+    users.forEach((u, id) => {
+      const kind = u.length < 2 ? "coast" : data.areas[u[0]].p === data.areas[u[1]].p ? "area" : "pref";
+      mesh[kind] += "M" + join(arcs[id]);
+    });
+    lines = {};
+    for (const k of ["area", "coast", "pref"]) lines[k] = svgEl("path", { class: "mesh mesh-" + k, d: mesh[k] }, g);
+    marks = svgEl("svg", { class: "qm qm-marks" }, container);
+    waves = svgEl("svg", { class: "qm qm-waves" }, container);
+    svgEl("path", { class: "wave-s" }, waves);
+    svgEl("path", { class: "wave-p" }, waves);
+
+    const wrap = insetWrap = div("okinawa-inset", container);
+    inset = svgEl("svg", {
+      viewBox: [OKINAWA.x0, OKINAWA.y0, OKINAWA.x1 - OKINAWA.x0, OKINAWA.y1 - OKINAWA.y0].map((v) => v.toFixed(3)).join(" "),
+    }, wrap);
+    svgEl("use", { href: "#qm-land" }, inset);       // the same paths, colours and rain included
+    div("okinawa-label", wrap).textContent = "沖縄";
+    insetEpi = epicentre(wrap);
+    home = div("qm-home hidden", container);
+    div("qm-home-dot", home);
+    div("qm-home-name", home);
+    epi = epicentre(container);
   }
 
-  function paint(regions, hypo) {
-    if (!ready) { pending = { regions, hypo }; return; }
-    for (const k in mainPaths) mainPaths[k].setAttribute("class", "pref");
-    for (const k in insetPaths) insetPaths[k].setAttribute("class", "pref");
-    // JMA's EEW forecast regions split Hokkaido into 北海道道央/道南/道北/道東 while
-    // the geojson has a single 北海道 — fall back to it. Regions arrive sorted by
-    // scale desc, so first-wins keeps the strongest color when several collapse.
-    const painted = new Set();
-    (regions || []).forEach((r) => {
-      if (r.scale > 0) {
-        const cls = "pref " + (SCALE_CLASS[r.scale] || "i1");
-        [mainPaths, insetPaths].forEach((paths) => {
-          const p = paths[r.name] || (r.name.startsWith("北海道") ? paths["北海道"] : null);
-          if (p && !painted.has(p)) { p.setAttribute("class", cls); painted.add(p); }
-        });
+  function epicentre(parent) {
+    const e = div("epi hidden", parent);
+    div("epi-ring", e);
+    const s = svgEl("svg", { viewBox: "0 0 24 24", class: "epi-x" }, e);
+    svgEl("path", { class: "epi-edge", d: "M5 5L19 19M5 19L19 5" }, s);
+    svgEl("path", { d: "M5 5L19 19M5 19L19 5" }, s);
+    return e;
+  }
+
+  const join = (a) => {
+    let s = a[0] + " " + a[1];
+    for (let i = 2; i < a.length; i += 2) s += "L" + a[i] + " " + a[i + 1];
+    return s;
+  };
+  // a ring's coordinates, its arcs joined end to end (each starts where the last one ended)
+  function ringCoords(ring) {
+    const out = [];
+    ring.forEach((id) => {
+      const a = arcs[id < 0 ? ~id : id], n = a.length / 2;
+      for (let k = 1; k < n; k++) {
+        const j = id < 0 ? n - 1 - k : k;
+        out.push(a[2 * j], a[2 * j + 1]);
       }
     });
+    return out;
+  }
+  const points = (ring) => join(ringCoords(ring));
 
-    mainEpi.style.display = "none";
-    insetEpi.style.display = "none";
-    const lat = hypo && hypo.latitude, lon = hypo && hypo.longitude;
-    if (typeof lat === "number" && typeof lon === "number" &&
-        lat > 20 && lat < 50 && lon > 120 && lon < 156) {
-      // Route by region (not the tight island box) so offshore Okinawa quakes —
-      // e.g. 与那国島近海 west of the westernmost island — still land in the inset.
-      if (lat < NANSEI_LAT && lon < NANSEI_LON) place(insetEpi, projInset, boxInset, lon, lat);
-      else place(mainEpi, projMain, boxMain, lon, lat);
-    }
+  // ---- one report ----------------------------------------------------------
+  // s: {areas: [{name, scale}], regions: [{name, scale}] (prefectures, when areas is empty),
+  //     hypo, home: {lat, lon, name, show}, whole, session, insets: {top, right, bottom, left} px}
+  function paint(s) {
+    state = s || {};
+    if (!ready) return;
+    const byArea = new Map(), byPref = new Map();
+    const good = (r) => r && r.scale > 0 && typeof r.name === "string";
+    (state.areas || []).filter(good).forEach((r) => byArea.set(r.name, r.scale));
+    if (!byArea.size) (state.regions || []).filter(good).forEach((r) => byPref.set(r.name, r.scale));
+    areas.forEach((a) => {
+      a.scale = (a.name && byArea.get(a.name)) || byPref.get(a.pref) || 0;
+      const cls = a.scale ? "area " + (SCALE_CLASS[a.scale] || "i1") : "area";
+      if (a.cls !== cls) { a.el.setAttribute("class", a.cls = cls); drawn = ""; }
+    });
+    frame();
   }
 
-  // Place the epicenter marker, clamped to stay inside its map so offshore
-  // epicenters near the edges still show (pinned to the nearest border).
-  function place(epi, project, box, lon, lat) {
-    const kx = Math.cos(((box.minLat + box.maxLat) / 2) * Math.PI / 180);
-    const W = (box.maxLon - box.minLon) * kx, H = box.maxLat - box.minLat;
-    const m = (W / 26) * 1.4;
-    let [x, y] = project(lon, lat);
-    x = Math.max(m, Math.min(W - m, x));
-    y = Math.max(m, Math.min(H - m, y));
-    epi.setAttribute("transform", `translate(${x.toFixed(2)} ${y.toFixed(2)})`);
-    epi.style.display = "";
+  const located = (h) => !!h && typeof h.latitude === "number" && typeof h.longitude === "number"
+    && h.latitude > 20 && h.latitude < 50 && h.longitude > 120 && h.longitude < 156;
+
+  // What the frame has to hold: the areas that felt it most, the epicentre, and this
+  // city while the shaking is still on its way here.
+  function focus() {
+    if (state.whole) return null;
+    const hit = areas.filter((a) => a.scale), max = Math.max(0, ...hit.map((a) => a.scale));
+    const floor = max >= 50 ? 30 : max >= 40 ? 20 : 10;    // a big quake is felt faintly over half the country
+    const framed = hit.filter((a) => a.scale >= floor), pts = framed.map((a) => [a.x, a.y]);
+    if (located(state.hypo)) pts.push([X(state.hypo.longitude), Y(state.hypo.latitude)]);
+    if (!pts.length) return null;
+    if (state.home && state.home.show) pts.push([X(state.home.lon), Y(state.home.lat)]);
+    // around a remote island there is only sea: add the nearest land one can recognise
+    const [ex, ey] = pts[pts.length - 1], off = (a) => Math.hypot(a.x - ex, a.y - ey);
+    const land = areas.filter((a) => a.big).sort((p, q) => off(p) - off(q))[0];
+    if (land && !framed.some((a) => a.big) && off(land) > MIN_SPAN / 2) pts.push([land.x, land.y]);
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]), pad = 0.7;
+    let b = { x0: Math.min(...xs) - pad, y0: Math.min(...ys) - pad, x1: Math.max(...xs) + pad, y1: Math.max(...ys) + pad };
+    if (state.session && held && held.session === state.session) {   // 第N報 after 第N報 must not make the map jump about
+      const h = held.box;
+      b = { x0: Math.min(b.x0, h.x0), y0: Math.min(b.y0, h.y0), x1: Math.max(b.x1, h.x1), y1: Math.max(b.y1, h.y1) };
+    }
+    if (!held || held.session !== state.session) held = { session: state.session, pad: {} };
+    held.box = b;
+    return b;
+  }
+
+  // Does the Okinawa inset cover the epicentre or an area that felt it? (Okinawa's own are in it.)
+  function underInset() {
+    const { offsetLeft: l, offsetTop: t, offsetWidth: w, offsetHeight: h } = insetWrap, m = 16;
+    const pts = areas.filter((a) => a.scale).map((a) => [a.x, a.y]);
+    if (located(state.hypo)) pts.push([X(state.hypo.longitude), Y(state.hypo.latitude)]);
+    return pts.some(([x, y]) => {
+      const px = (x - view.x) / view.u, py = (y - view.y) / view.u;
+      return !(y > OKINAWA.y0 && x < OKINAWA.x1) && px > l - m && px < l + w + m && py > t - m && py < t + h + m;
+    });
+  }
+
+  function frame() {
+    const W = container.clientWidth, H = container.clientHeight;
+    if (!W || !H) return;                              // overlay hidden: framed when it opens
+    const f = focus(), b = f || WHOLE, ins = { ...state.insets };
+    container.classList.toggle("is-whole", !f);        // the inset belongs to the whole-country view
+    if (f && state.session) {                          // the panel's height changes with its text; the frame must not
+      for (const k in ins) ins[k] = held.pad[k] = Math.max(ins[k], held.pad[k] || 0);
+    }
+    // the whole country may run under what lies at its sides, not under a portrait panel
+    const left = f && ins.left || 0, top = f && ins.top || 0;
+    const fw = Math.max(W * 0.25, W - left - (f && ins.right || 0)), fh = Math.max(H * 0.25, H - top - (ins.bottom || 0));
+    const u = Math.max((b.x1 - b.x0) / fw, (b.y1 - b.y0) / fh, f ? MIN_SPAN / Math.min(fw, fh) : 0);
+    view = { u, W, H, x: (b.x0 + b.x1) / 2 - (left + fw / 2) * u, y: (b.y0 + b.y1) / 2 - (top + fh / 2) * u };
+    if (!f && W > H && underInset()) {                 // 4:3: a quake in Kyushu clear of the Okinawa inset beside it
+      view.x = Math.min(view.x, b.x0 - (insetWrap.offsetLeft + insetWrap.offsetWidth + 6) * u);
+    }
+    const vb = [view.x, view.y, W * u, H * u].map((v) => v.toFixed(4)).join(" ");
+    if (vb !== base.getAttribute("viewBox")) {         // an EEW brings a report a second: most change nothing here
+      [base, marks, waves].forEach((s) => s.setAttribute("viewBox", vb));
+      lines.area.setAttribute("stroke-width", (0.7 * u).toFixed(5));
+      lines.coast.setAttribute("stroke-width", (1 * u).toFixed(5));
+      lines.pref.setAttribute("stroke-width", (1.7 * u).toFixed(5));
+      drawn = "";
+    }
+    const h = state.hypo, key = vb + (located(h) ? " " + h.longitude + " " + h.latitude : "");
+    if (drawn !== key) { label(); drawn = key; }
+    placeMarkers();
+    drawWave();
+  }
+
+  // 震度 written on the areas, strongest first, wherever there is room.
+  function label() {
+    marks.innerHTML = "";
+    const u = view.u, fs = Math.max(12, Math.min(19, Math.min(view.W, view.H) / 52));
+    const hit = areas.filter((a) => a.scale).sort((p, q) => q.scale - p.scale);
+    const floor = hit.length && hit[0].scale >= 40 ? 30 : 10;
+    const placed = [];
+    const c = state.home;                              // the city's own marker keeps its place
+    if (c && typeof c.lat === "number") {
+      const w = 3.6 * fs;
+      placed.push({ x: (X(c.lon) - view.x) / u + w / 2 - 8, y: (Y(c.lat) - view.y) / u, w });
+    }
+    const q = located(state.hypo) ? state.hypo : null;
+    const R = Math.max(13, Math.min(25, Math.min(view.W, view.H) * 0.022));    // half the ✕ (.epi-x)
+    const ex = q && (X(q.longitude) - view.x) / u, ey = q && (Y(q.latitude) - view.y) / u;
+    hit.filter((a) => a.scale >= floor).forEach((a) => {
+      const text = SCALE_LABEL[a.scale] || "";
+      const w = (text.length > 1 ? 2.15 : 1.45) * fs, h = 1.4 * fs;
+      const px = (a.x - view.x) / u;
+      let py = (a.y - view.y) / u;
+      // the hardest-hit area is often the one under the ✕: its number steps above or below
+      if (q && Math.abs(px - ex) < w / 2 + R && Math.abs(py - ey) < h / 2 + R) py = ey + (py > ey ? 1 : -1) * (h / 2 + R);
+      if (!text || px < 0 || py < 0 || px > view.W || py > view.H) return;
+      if (placed.some((p) => Math.abs(p.x - px) < (p.w + w) / 2 + 1 && Math.abs(p.y - py) < h + 1)) return;
+      placed.push({ x: px, y: py, w });
+      const g = svgEl("g", { class: "qm-label " + (SCALE_CLASS[a.scale] || "i1") }, marks);
+      const y = view.y + py * u;
+      svgEl("rect", { x: (a.x - w * u / 2).toFixed(4), y: (y - h * u / 2).toFixed(4), width: (w * u).toFixed(4),
+        height: (h * u).toFixed(4), rx: (0.3 * fs * u).toFixed(4), "stroke-width": (1.5 * u).toFixed(5) }, g);
+      svgEl("text", { x: a.x.toFixed(4), y: (y + 0.36 * fs * u).toFixed(4), "font-size": (fs * u).toFixed(5) }, g).textContent = text;
+    });
+  }
+
+  function placeMarkers() {
+    const h = located(state.hypo) ? state.hypo : null;
+    const at = (el, lon, lat, m) => {
+      const x = (X(lon) - view.x) / view.u, y = (Y(lat) - view.y) / view.u;
+      const inside = x >= 0 && y >= 0 && x <= view.W && y <= view.H;
+      el.style.left = Math.max(m, Math.min(view.W - m, x)).toFixed(1) + "px";   // just off the frame: pinned to its edge
+      el.style.top = Math.max(m, Math.min(view.H - m, y)).toFixed(1) + "px";
+      return inside;
+    };
+    // the whole-country view shows the southwest only in its inset
+    const south = !!h && container.classList.contains("is-whole")
+      && Y(h.latitude) > OKINAWA.y0 && X(h.longitude) < OKINAWA.x1;
+    epi.classList.toggle("hidden", !h || south);
+    insetEpi.classList.toggle("hidden", !south);
+    if (h && !south) at(epi, h.longitude, h.latitude, 26);
+    if (south) {
+      const pc = (v, a, b) => Math.max(6, Math.min(94, (v - a) / (b - a) * 100)).toFixed(1) + "%";
+      insetEpi.style.left = pc(X(h.longitude), OKINAWA.x0, OKINAWA.x1);
+      insetEpi.style.top = pc(Y(h.latitude), OKINAWA.y0, OKINAWA.y1);
+    }
+    const c = state.home;
+    const seen = !!c && typeof c.lat === "number" && typeof c.lon === "number" && at(home, c.lon, c.lat, 0);
+    home.classList.toggle("hidden", !seen);
+    if (seen) home.children[1].textContent = c.name || "";
+  }
+
+  // The 細分区域 a place lies in ("" at sea or before the map has loaded).
+  let askedAt = null;          // the last answer: the same city is asked for with every report
+  function areaAt(lat, lon) {
+    if (askedAt && askedAt.lat === lat && askedAt.lon === lon) return askedAt.name;
+    const x = X(lon), y = Y(lat);
+    const inside = (ring) => {
+      const p = ringCoords(ring);
+      let hit = false;
+      for (let i = 0, j = p.length - 2; i < p.length; j = i, i += 2) {
+        if ((p[i + 1] > y) !== (p[j + 1] > y) && x < (p[j] - p[i]) * (y - p[i + 1]) / (p[j + 1] - p[i + 1]) + p[i]) hit = !hit;
+      }
+      return hit;
+    };
+    const a = areas.find((it) => it.name && it.rings.filter(inside).length % 2);
+    if (!ready) return "";
+    askedAt = { lat, lon, name: a ? a.name : "" };
+    return askedAt.name;
+  }
+
+  // ---- P and S wave fronts -------------------------------------------------
+  // w: {lat, lon, km[], p[], s[], started}; `started` is the quake's origin on the clock
+  // of performance.now(). null takes them off.
+  const WAVE_MS = 400;           // ~3 px a step: reads as motion, and costs a tablet little
+  let waveOn = null, waveTimer = null;
+  function setWave(w) {
+    waveOn = w && [w.km, w.p, w.s].every(Array.isArray) && located({ latitude: w.lat, longitude: w.lon }) ? w : null;
+    if (ready) startWave();
+  }
+  function startWave() {
+    clearInterval(waveTimer);
+    waveTimer = waveOn ? setInterval(drawWave, WAVE_MS) : null;
+    drawWave();
+  }
+
+  // How far a front has come after t seconds: the travel-time table read backwards.
+  // -1 before it reaches the surface, null once it has left the table.
+  function reach(times, km, t) {
+    if (!(t >= times[0])) return -1;
+    for (let i = 1; i < times.length; i++) {
+      if (t < times[i]) return km[i - 1] + (km[i] - km[i - 1]) * (t - times[i - 1]) / (times[i] - times[i - 1]);
+    }
+    return null;
+  }
+
+  function circle(lat, lon, km) {
+    const r = km / KM_PER_DEG * Math.PI / 180, a = lat * Math.PI / 180;
+    let d = "";
+    for (let i = 0; i < 72; i++) {
+      const z = i * Math.PI / 36;
+      const b = Math.asin(Math.sin(a) * Math.cos(r) + Math.cos(a) * Math.sin(r) * Math.cos(z));
+      const l = Math.atan2(Math.sin(z) * Math.sin(r) * Math.cos(a), Math.cos(r) - Math.sin(a) * Math.sin(b));
+      d += (i ? "L" : "M") + X(lon + l * 180 / Math.PI).toFixed(3) + " " + Y(b * 180 / Math.PI).toFixed(3);
+    }
+    return d + "Z";
+  }
+
+  function drawWave() {
+    if (!ready || !view) return;
+    const [s, p] = waves.children;
+    const t = waveOn ? (performance.now() - waveOn.started) / 1000 : -1;
+    const far = [];
+    [[s, "s", 3], [p, "p", 2]].forEach(([el, k, px]) => {
+      const km = waveOn ? reach(waveOn[k], waveOn.km, t) : -1;
+      if (km === null) far.push(k);
+      el.setAttribute("d", km > 0 ? circle(waveOn.lat, waveOn.lon, km) : "");
+      el.setAttribute("stroke-width", (px * view.u).toFixed(5));
+    });
+    if (far.length === 2) { waveOn = null; clearInterval(waveTimer); waveTimer = null; }   // both have left the country
   }
 
   // ---- rain outlook ------------------------------------------------------
-  // The map is equirectangular (makeProject). The backend reprojects JMA's
-  // Web-Mercator tiles onto a plain lon/lat grid over rain.box, so one image per
-  // frame maps linearly onto either map: its corners go through the projection.
+  // The backend reprojects JMA's tiles onto a plain lon/lat grid over rain.box, so one
+  // image per frame maps linearly onto this map. It lies over the 震度 fills and under
+  // the borders (JMA's drizzle colour is near-white); the inset repeats it by itself.
+  let rain = null, rainIdx = 0, rainRoot = null;
+  // Frames load one at a time (loadRain): all at once would hold the browser's few
+  // connections to this host for as long as JMA is slow, and the quake screen's own
+  // requests would queue behind them.
+  let rainLoads = [];   // per frame, once asked: Promise settled when its image has
+  let rainWaits = [];   // asked before the map was built: resolvers, run once it is
+
   function buildRain() {
     removeRain();
-    [[mainSvg, projMain, boxMain], [insetSvg, projInset, boxInset]].forEach(([svg, project, b]) => {
-      const kx = Math.cos(((b.minLat + b.maxLat) / 2) * Math.PI / 180);
-      const W = ((b.maxLon - b.minLon) * kx).toFixed(3), H = (b.maxLat - b.minLat).toFixed(3);
-      // a nested <svg> the size of the viewBox clips the image to the map's own
-      // frame (the letterbox and the Okinawa inset's corner stay clean)
-      const root = document.createElementNS(NS, "svg");
-      root.setAttribute("class", "rain");
-      root.setAttribute("x", "0"); root.setAttribute("y", "0");
-      root.setAttribute("width", W); root.setAttribute("height", H);
-      root.setAttribute("viewBox", `0 0 ${W} ${H}`);
-      const [bw, bs, be, bn] = rain.box;
-      const [x0, y0] = project(bw, bn), [x1, y1] = project(be, bs);
-      rain.frames.forEach((f, i) => {
-        const g = document.createElementNS(NS, "g");
-        g.setAttribute("class", "rain-frame");
-        g.style.display = i === rainIdx ? "" : "none";
-        const img = document.createElementNS(NS, "image");
-        img._src = f.image;   // set as href by loadRain
-        img.setAttribute("x", x0.toFixed(4)); img.setAttribute("y", y0.toFixed(4));
-        img.setAttribute("width", (x1 - x0).toFixed(4)); img.setAttribute("height", (y1 - y0).toFixed(4));
-        img.setAttribute("preserveAspectRatio", "none");
-        g.appendChild(img);
-        root.appendChild(g);
-      });
-      svg.insertBefore(root, svg._epi);   // above the 震度 fills, below the epicentre
-      rainRoots.push(root);
-      // JMA's light-rain colour is near-white: redraw the prefecture borders over
-      // the rain (unfilled, so the 震度 colours stay underneath), still under the epicentre
-      const ol = document.createElementNS(NS, "g");
-      ol.setAttribute("class", "rain-outline");
-      new Set(Object.values(svg._paths)).forEach((p) => {
-        const o = document.createElementNS(NS, "path");
-        o.setAttribute("d", p.getAttribute("d"));
-        ol.appendChild(o);
-      });
-      svg.insertBefore(ol, svg._epi);
-      rainRoots.push(ol);
+    const [w, s, e, n] = rain.box, b = box(w, s, e, n);
+    rainRoot = svgEl("g", { class: "rain" });
+    rain.frames.forEach((f, i) => {
+      const img = svgEl("image", { x: b.x0.toFixed(4), y: b.y0.toFixed(4), width: (b.x1 - b.x0).toFixed(4),
+        height: (b.y1 - b.y0).toFixed(4), preserveAspectRatio: "none" }, rainRoot);
+      img._src = f.image;   // set as href by loadRain
+      img.style.display = i === rainIdx ? "" : "none";
     });
+    lines.area.parentNode.insertBefore(rainRoot, lines.area);
     rainWaits.forEach((done, i) => { if (done) frameLoad(i).then(done); });
     rainWaits = [];
   }
 
-  // rainRoots minus the outline groups: the per-map roots holding a <g> per frame
-  function rainFrameRoots() { return rainRoots.filter((r) => r.getAttribute("class") === "rain"); }
-
   function removeRain() {
+    if (!rainRoot) return;
     // dropping the href cancels an image still queued; detaching alone leaves it loading
-    rainFrameRoots().forEach((r) => r.querySelectorAll("image").forEach((img) => img.removeAttribute("href")));
-    rainRoots.forEach((r) => { if (r.parentNode) r.parentNode.removeChild(r); });
-    rainRoots = [];
+    [...rainRoot.children].forEach((img) => img.removeAttribute("href"));
+    if (rainRoot.parentNode) rainRoot.parentNode.removeChild(rainRoot);
+    rainRoot = null;
   }
 
-  // Set frame i's hrefs on both maps; settles once every one of its images has
-  // fired load or error (a failed image hides itself rather than show a broken one).
+  // Set frame i's href; settles once it has fired load or error (a failed image hides
+  // itself rather than show a broken one).
   function frameLoad(i) {
-    const imgs = [];
-    rainFrameRoots().forEach((root) => { if (root.children[i]) imgs.push(...root.children[i].children); });
+    const img = rainRoot && rainRoot.children[i];
+    if (!img) return Promise.resolve();
     return new Promise((resolve) => {
-      let left = imgs.length;
-      if (!left) { resolve(); return; }
-      const done = () => { if (--left === 0) resolve(); };
-      imgs.forEach((img) => {
-        img.onload = done;
-        img.onerror = () => { img.style.visibility = "hidden"; done(); };
-        img.setAttribute("href", img._src);
-      });
+      img.onload = () => resolve();
+      img.onerror = () => { img.style.visibility = "hidden"; resolve(); };
+      img.setAttribute("href", img._src);
     });
   }
 
   // frames: [{image, ...}], each image covering box = [lon W, lat S, lon E, lat N].
   // Replaces any rain already laid; before the map has loaded it waits for init().
   // No image is fetched until its frame is asked for with loadRain.
-  function setRain(frames, box) {
-    rain = { frames: frames.slice(), box: box.slice() };
+  function setRain(frames, bounds) {
+    rain = { frames: frames.slice(), box: bounds.slice() };
     rainIdx = 0;
     rainLoads = [];
     rainWaits = [];
     if (ready) buildRain();
   }
 
-  // Fetch frame i's image (once, both maps); the Promise settles when it has loaded or failed.
+  // Fetch frame i's image (once); the Promise settles when it has loaded or failed.
   function loadRain(i) {
     if (!rain || !(i >= 0 && i < rain.frames.length)) return Promise.resolve();
     if (!rainLoads[i]) rainLoads[i] = ready ? frameLoad(i) : new Promise((r) => { rainWaits[i] = r; });
     return rainLoads[i];
   }
 
-  // Show frame i only, on both maps.
   function showRain(i) {
     rainIdx = i;
-    rainFrameRoots().forEach((root) => [...root.children].forEach((g, k) => { g.style.display = k === i ? "" : "none"; }));
+    if (rainRoot) [...rainRoot.children].forEach((img, k) => { img.style.display = k === i ? "" : "none"; });
   }
 
   function clearRain() {
@@ -330,5 +431,5 @@
     removeRain();
   }
 
-  window.QuakeMap = { init, paint, setRain, loadRain, showRain, clearRain };
+  window.QuakeMap = { init, paint, areaAt, setWave, setRain, loadRain, showRain, clearRain };
 })();

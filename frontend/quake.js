@@ -7,9 +7,16 @@
 const overlay = document.getElementById("quake-overlay");
 let quakeHideTimer = null, quakeTickTimer = null, quakeIdleTimer = null, currentQuakeKey = null;
 const MANUAL_IDLE_MS = 60 * 1000;   // auto-return a manually-opened 🗾 overlay to the dashboard if left untouched
-let manualMode = false, shownEvent = null, dismissedBase = null, dismissedRank = -1;
+const CANCELLED_MS = 10 * 1000;     // how long a retracted alarm says so before the screen closes
+let manualMode = false, shownEvent = null;
 let recentQuakes = [];   // last N 地震情報 for the 🗾 browse list
 let recentCount = 5;     // N, from /api/config (EARTHQUAKE_RECENT_COUNT) — kept in step with the backend
+const dismissed = new Map();        // event base → severityRank when it was closed by hand
+let quakeSession = 0;               // one takeover: its map frame only ever widens
+let quakeWhole = false;             // the map shows the whole country instead of the quake's surroundings
+
+const $q = (id) => document.getElementById(id);
+const quakeUp = () => !overlay.classList.contains("hidden");
 
 // Key by the quake itself, not the bulletin — dismissing one bulletin then also
 // dismisses the same quake's follow-up reports (第2報, 詳報…). A 地震情報 is keyed by
@@ -18,6 +25,22 @@ let recentCount = 5;     // N, from /api/config (EARTHQUAKE_RECENT_COUNT) — ke
 // retracts. Mirrors quake_key / _event_base in backend/earthquake.py.
 const quakeKey = (ev) => (ev && (ev.kind === "eew" ? (ev.id || ev.originTime) : (ev.originTime || ev.id))) || "";
 const eventBase = (ev) => ev.kind + ":" + quakeKey(ev);
+// Two 地震情報 with one key can still be two quakes: the key is only a minute. Mirrors
+// _another_quake in backend/earthquake.py.
+function anotherQuake(a, b) {
+  const [p, q] = [a, b].map((e) => e.hypocenter || {});
+  const measured = (h) => !h.fromEew && typeof h.latitude === "number" && typeof h.longitude === "number" && Math.abs(h.latitude) < 90;
+  if (measured(p) && measured(q)) {
+    const east = Math.abs(p.longitude - q.longitude) % 360;
+    return Math.abs(p.latitude - q.latitude) >= 3 || Math.min(east, 360 - east) >= 4;
+  }
+  const [m, n] = [a, b].map((e) => (e.regions || []).map((r) => r.name));
+  return m.length > 0 && n.length > 0 && !m.some((name) => n.includes(name));
+}
+// `ev` reports on the quake that `up` shows: the same screen goes on. The backend names
+// the EEW a 地震情報 belongs to (eewId).
+const sameQuake = (ev, up) => (eventBase(ev) === eventBase(up) && (ev.kind === "eew" || !anotherQuake(ev, up)))
+  || (ev.kind === "quake" && up.kind === "eew" && !!ev.eewId && ev.eewId === quakeKey(up));
 
 function scaleClass(s) { return SCALE_CLASS[s] || "i1"; }   // SCALE_CLASS: core.js
 function quakeScale(ev) {
@@ -31,13 +54,16 @@ function quakeScale(ev) {
 
 // A tsunami WARNING must not depend on how hard the floor shook here: the classic
 // shape is moderate local 震度 with a catastrophic wave (2011: 震度4 in much of
-// Tohoku's coast under a 大津波警報). Warning-class forecasts bypass the per-device
-// threshold; an advisory (注意報) does not — it still shows in the 🗾 list.
+// Tohoku's coast under a 大津波警報). It bypasses the per-device threshold; an
+// advisory (注意報) does not. `tsunamiAlarm` is the backend's verdict: every report
+// issued while a warning stands repeats it, so without that each small aftershock
+// would take the screen for hours.
 const TSUNAMI_TAKEOVER = new Set(["Warning", "MajorWarning"]);
+const tsunamiAlarm = (ev) => !!ev && (typeof ev.tsunamiAlarm === "boolean" ? ev.tsunamiAlarm : TSUNAMI_TAKEOVER.has(ev.tsunami));
 // An EEW 警報 (P2P's are all 警報; a Wolfx 予報 carries warn:false) always shows.
 const isWarning = (ev) => !!ev && ev.kind === "eew" && ev.warn !== false;
 function mustTakeOver(ev) {
-  return TSUNAMI_TAKEOVER.has(ev.tsunami) || isWarning(ev) || quakeScale(ev) >= (minScale || 0);
+  return tsunamiAlarm(ev) || isWarning(ev) || quakeScale(ev) >= (minScale || 0);
 }
 // How "serious" a bulletin is, for the dismiss rule: the raw 震度 (-1 unknown) plus
 // a big step for a tsunami warning. A dismissed event stays closed for follow-ups
@@ -46,8 +72,18 @@ function mustTakeOver(ev) {
 // outranks any 予報, so a dismissed 予報 never holds back its quake's 警報.
 function severityRank(ev) {
   const s = Number(ev && ev.maxScale);
-  return (Number.isFinite(s) && s >= 0 ? s : -1) + (TSUNAMI_TAKEOVER.has(ev && ev.tsunami) ? 1000 : 0)
+  return (Number.isFinite(s) && s >= 0 ? s : -1)
+    + (tsunamiAlarm(ev) ? (ev.tsunamiGrade === "MajorWarning" ? 2000 : 1000) : 0)
     + (isWarning(ev) ? 100 : 0);
+}
+// May another quake's report cover the one a takeover is showing? The strongest live
+// picture stays; what is about to shake beats what already has. Mirrors _supersedes
+// in backend/earthquake.py, which decides the same for a tablet that reconnects.
+function outranks(ev, up) {
+  if (isWarning(ev) !== isWarning(up) && ev.kind === "eew" && up.kind === "eew") return isWarning(ev);
+  if (isWarning(up) || (ev.kind === "eew" && up.kind === "eew")) return quakeScale(ev) > quakeScale(up);
+  if (tsunamiAlarm(up) && !tsunamiAlarm(ev) && !isWarning(ev)) return false;
+  return tsunamiAlarm(ev) || quakeScale(ev) >= quakeScale(up);
 }
 
 function formatDepth(km) {
@@ -57,81 +93,115 @@ function formatDepth(km) {
 }
 function formatMag(m) {
   if (m === null || m === undefined || m < 0) return t("unknown");
-  return "M" + m;
+  return "M" + (Number.isInteger(m) ? m.toFixed(1) : m);
+}
+function quakeDate(s) {
+  const d = new Date(String(s || "").replace(/\//g, "-").replace(" ", "T"));
+  return isNaN(d.getTime()) ? null : d;
 }
 function formatOrigin(s) {
   if (!s) return "—";
-  const d = new Date(s.replace(/\//g, "-").replace(" ", "T"));
-  if (isNaN(d.getTime())) return s;
+  const d = quakeDate(s);
+  if (!d) return s;
   return new Intl.DateTimeFormat(locale, {
     month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
   }).format(d);
 }
 
-// A real earthquake/EEW arrived: take over the screen and auto-hide after 5 min.
+// A real earthquake/EEW arrived: take over the screen and auto-hide after the hold.
 function handleQuake(ev) {
   if (!ev || !ev.kind) return;
+  const up = quakeUp() && !manualMode ? shownEvent : null;   // what a takeover is showing now
   if (ev.cancelled) {
-    // a cancel only hides the event it refers to — not an unrelated takeover
+    // a cancel only ends the event it refers to — not an unrelated takeover
     // that happens to be on screen, and never a manual 🗾 browse session
-    if (!manualMode && shownEvent && eventBase(shownEvent) === eventBase(ev)) hideQuake();
+    if (up && eventBase(up) === eventBase(ev)) showCancelled();
     return;
   }
-  if (ev.kind === "quake") {                       // keep the browse list fresh
-    const key = quakeKey(ev);
-    recentQuakes = [ev, ...recentQuakes.filter((e) => quakeKey(e) !== key)].slice(0, recentCount);
-    if (manualMode && !overlay.classList.contains("hidden")) {
-      // someone is looking at the list right now: a new sub-threshold quake must
-      // appear in it, not sit in memory until the 15-minute refresh
-      const i = recentQuakes.findIndex((e) => shownEvent && quakeKey(e) === quakeKey(shownEvent));
-      renderRecentList();
-      document.querySelectorAll("#quake-recent .rq-item").forEach((el, k) =>
-        el.classList.toggle("active", k === i));
-    }
+  if (ev.kind === "quake") noteRecentQuake(ev);
+  const key = [ev.kind, ev.id, ev.bulletin, tsunamiAlarm(ev) ? ev.tsunamiGrade : ""].join(":");
+  if (up && sameQuake(ev, up)) {
+    // Its own next report, whatever this device's threshold: what is on the screen must
+    // not stay out of date. Only news worth a takeover starts the hold afresh, though —
+    // not a replay after a reconnect, not a forecast revised down.
+    const news = key !== currentQuakeKey && mustTakeOver(ev);
+    showQuakeLayout(ev);
+    currentQuakeKey = key;
+    if (news && holdMs(ev) > quakeEnd - Date.now()) scheduleHide(ev);   // never cut short by a late copy
+    return;
   }
   if (!mustTakeOver(ev)) return;                   // below this device's 震度 threshold → 🗾 list only
-  // a 予報 never covers a 警報 that is up (another quake's: the backend already
-  // stops a quake's 予報 once it has been warned)
-  if (ev.kind === "eew" && !isWarning(ev) && !manualMode && isWarning(shownEvent)
-      && !overlay.classList.contains("hidden")) return;
-  if (!manualMode && eventBase(ev) === dismissedBase && severityRank(ev) <= dismissedRank) return;  // user closed this one
-  const key = ev.kind + ":" + ev.id + ":" + ev.bulletin;
-  if (key === currentQuakeKey && !overlay.classList.contains("hidden")) return;  // this very bulletin is already up (replay after a reconnect): keep its countdown
-  dismissedBase = null;
-  dismissedRank = -1;
+  if (up && !outranks(ev, up)) return;
+  if (!manualMode && dismissed.has(eventBase(ev)) && severityRank(ev) <= dismissed.get(eventBase(ev))) return;  // user closed this one
+  dismissed.delete(eventBase(ev));
   manualMode = false;
-  document.getElementById("quake-recent").classList.add("hidden");   // live takeover: no list
+  quakeSession++;
+  quakeWhole = false;
+  $q("quake-recent").classList.add("hidden");      // live takeover: no list
   showQuakeLayout(ev);
   currentQuakeKey = key;
-  // prefer the duration (clock-skew-proof local deadline) over the server epoch
-  scheduleHide(ev.holdFor ? Date.now() / 1000 + ev.holdFor : ev.expiresAt);
+  scheduleHide(ev);
+}
+
+// Keep the browse list fresh, newest quake first (a late report of an older one must
+// not jump to the top). Someone looking at it right now sees the change at once.
+function noteRecentQuake(ev) {
+  recentQuakes = [ev, ...recentQuakes.filter((e) => !sameQuake(ev, e))]
+    .sort((a, b) => String(b.originTime || "").localeCompare(String(a.originTime || ""))).slice(0, recentCount);
+  if (manualMode && quakeUp()) {
+    if (shownEvent && sameQuake(ev, shownEvent)) { shownEvent = ev; renderQuake(ev); }
+    renderRecentList();
+    markRecent(recentQuakes.findIndex((e) => shownEvent && sameQuake(e, shownEvent)));
+  }
 }
 
 // ✕ sits exactly where 🗾 is, so one spot opens and closes the quake screen. 🗾's
 // place depends on the header (a live alert banner pushes it down, sizes are
 // clamp()ed), so measure it rather than mirror it in CSS.
 function alignQuakeClose() {
-  if (overlay.classList.contains("hidden")) return;
-  const tb = document.getElementById("quake-toggle").getBoundingClientRect();
+  if (!quakeUp()) return;
+  const tb = $q("quake-toggle").getBoundingClientRect();
   if (!tb.width) return;                           // not laid out: keep the CSS position
-  const btn = document.getElementById("quake-close");
-  const r = btn.offsetWidth / 2;
-  btn.style.top = Math.max(0, tb.top + tb.height / 2 - r) + "px";
-  btn.style.right = Math.max(0, window.innerWidth - (tb.left + tb.width / 2) - r) + "px";
+  const btn = $q("quake-close"), zoom = $q("quake-zoom");
+  // …but never over the panel's title: under a banner of two or three lines 🗾 sits lower
+  // than the panel can reach.
+  const css = getComputedStyle(document.querySelector(".quake-panel"));
+  const panelTop = window.innerHeight * (1 - parseFloat(css.maxHeight) / 100) - parseFloat(css.bottom);
+  const r = btn.offsetWidth / 2, top = Math.max(0, Math.min(tb.top + tb.height / 2 - r, panelTop - r * 2 - 4));
+  btn.style.top = top + "px";
+  const right = Math.max(0, window.innerWidth - (tb.left + tb.width / 2) - r);
+  btn.style.right = right + "px";
+  zoom.style.top = top + "px";                     // beside it: below would be the panel's place
+  zoom.style.right = right + r * 2.3 + "px";
 }
-window.addEventListener("resize", alignQuakeClose);
+window.addEventListener("resize", () => { alignQuakeClose(); if (quakeUp()) paintQuakeMap(); });
 
 function showQuakeLayout(ev) {
   shownEvent = ev || null;
-  if (ev) renderQuake(ev); else renderEmptyQuake();
-  overlay.classList.remove("hidden");
+  overlay.classList.remove("hidden");              // first: the map frames itself on what is laid out
   alignQuakeClose();
   overlay.classList.toggle("is-eew", !!ev && ev.kind === "eew");
+  overlay.classList.toggle("is-warning", isWarning(ev));
   overlay.classList.toggle("is-live", !!ev);   // system takeover (not a 🗾 browse): caution-tape frame
-  document.getElementById("quake-toggle").classList.add("active");
+  $q("quake-toggle").classList.add("active");
+  if (ev) $q("quake-foot").classList.remove("hidden");   // the panel at its full height: the map is framed around it
+  if (ev) renderQuake(ev); else renderEmptyQuake();
   // a system takeover is about the quake alone: no rain (and none left over from a 🗾 browse)
   if (ev) stopQuakeRain(); else startQuakeRain();
   if (ev) closeLink();   // and nothing left running under it (the link page would outlast the hold)
+}
+
+// The alarm was withdrawn: say so for a moment. A red screen that merely vanishes
+// leaves everyone wondering whether to keep hiding under the table.
+function showCancelled() {
+  overlay.classList.remove("is-eew", "is-warning");
+  $q("quake-banner").className = "quake-banner cancelled";
+  $q("quake-sub").textContent = t("eewCancelled");
+  $q("quake-serial").textContent = "";
+  setQuakeWave(null);
+  currentQuakeKey = null;
+  shownEvent = null;                               // retracted: the next alarm has nothing to outrank
+  scheduleHide({ holdFor: CANCELLED_MS / 1000 });
 }
 
 // Idle timer for a manually-opened overlay: return to the dashboard if untouched,
@@ -143,52 +213,48 @@ function armManualIdle() {
 
 // Manual button (🗾): open the earthquake layout on demand, or close it.
 function toggleQuakeLayout() {
-  if (!overlay.classList.contains("hidden")) { closeQuake(); return; }
-  dismissedBase = null;               // user wants to look; allow live events again
+  if (quakeUp()) { closeQuake(); return; }
+  dismissed.clear();                  // user wants to look; allow live events again
   manualMode = true;
-  clearTimeout(quakeHideTimer);
-  clearInterval(quakeTickTimer);
+  quakeWhole = true;                  // the country first, with its rain; a quake picked from the list zooms in
+  stopQuakeCountdown();
   loadRecentQuakes();                 // on-demand refresh so the browse list is current when opened
-  const recentEl = document.getElementById("quake-recent");
   if (recentQuakes.length) {
     renderRecentList();
-    recentEl.classList.remove("hidden");
+    $q("quake-recent").classList.remove("hidden");
     selectRecent(0);                  // show the newest, list lets you pick others
   } else {
-    recentEl.classList.add("hidden");
+    $q("quake-recent").classList.add("hidden");
     showQuakeLayout(null);            // nothing recorded yet -> empty state
-    document.getElementById("quake-remaining").textContent = t("manualHint");
   }
   armManualIdle();
 }
 
 // Build the tappable list of recent quakes (manual browse mode only).
 function renderRecentList() {
-  const el = document.getElementById("quake-recent");
+  const el = $q("quake-recent");
+  const add = (parent, tag, cls, text) => {
+    const e = document.createElement(tag);
+    e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    parent.appendChild(e);
+    return e;
+  };
   el.innerHTML = "";
-  const title = document.createElement("div");
-  title.className = "rq-title";
-  title.textContent = t("recentList");
-  el.appendChild(title);
+  add(el, "div", "rq-title", t("recentList"));
   recentQuakes.forEach((ev, i) => {
-    const item = document.createElement("div");
-    item.className = "rq-item";
-    const b = document.createElement("span");
-    b.className = "r-badge " + (ev.maxScale > 0 ? scaleClass(ev.maxScale) : "i1");
-    b.textContent = ev.maxIntensity || "—";
-    const txt = document.createElement("div");
-    txt.className = "rq-text";
-    const place = document.createElement("div");
-    place.className = "rq-place";
-    place.textContent = (ev.hypocenter && ev.hypocenter.name) || "—";
-    const time = document.createElement("div");
-    time.className = "rq-time";
-    time.textContent = formatOrigin(ev.originTime);
-    txt.appendChild(place); txt.appendChild(time);
-    item.appendChild(b); item.appendChild(txt);
-    item.onclick = () => selectRecent(i);
-    el.appendChild(item);
+    const h = ev.hypocenter || {};
+    const item = add(el, "div", "rq-item");
+    add(item, "span", "r-badge " + (ev.maxScale > 0 ? scaleClass(ev.maxScale) : "i0"), ev.maxIntensity || "—");
+    const txt = add(item, "div", "rq-text");
+    add(txt, "div", "rq-place", h.name || "—");
+    add(txt, "div", "rq-time", formatOrigin(ev.originTime));
+    if (h.magnitude >= 0) add(item, "span", "rq-mag", formatMag(h.magnitude));
+    item.onclick = () => { quakeWhole = false; selectRecent(i); };
   });
+}
+function markRecent(i) {
+  document.querySelectorAll("#quake-recent .rq-item").forEach((el, k) => el.classList.toggle("active", k === i));
 }
 
 // Show recent quake i and highlight its list row.
@@ -196,84 +262,114 @@ function selectRecent(i) {
   const ev = recentQuakes[i];
   if (!ev) return;
   shownEvent = ev;
-  renderQuake(ev);
   overlay.classList.remove("hidden");
   alignQuakeClose();
-  overlay.classList.remove("is-eew", "is-live");
-  document.getElementById("quake-toggle").classList.add("active");
-  document.querySelectorAll("#quake-recent .rq-item").forEach((el, k) =>
-    el.classList.toggle("active", k === i));
-  document.getElementById("quake-remaining").textContent =
-    `${t("recentQuake")} · ${formatOrigin(ev.originTime)}`;
+  overlay.classList.remove("is-eew", "is-warning", "is-live");
+  $q("quake-toggle").classList.add("active");
+  markRecent(i);
+  renderQuake(ev);
   armManualIdle();   // each interaction resets the auto-close countdown
   startQuakeRain();
 }
 
+// The map (or its button) was tapped: the quake's surroundings ⇄ the whole country.
+function toggleQuakeZoom() {
+  if (!shownEvent) return;
+  quakeWhole = !quakeWhole;
+  paintQuakeMap();
+  if (manualMode) armManualIdle();
+}
+
+$q("quake-map").onclick = toggleQuakeZoom;
+// map.js, once its data is in: only now is it known which area this city lies in
+$q("quake-map").addEventListener("mapready", () => { if (shownEvent) { renderHere(shownEvent); paintQuakeMap(); } });
+$q("quake-zoom").onclick = toggleQuakeZoom;
+
 // Close the earthquake screen (✕ or 🗾). Dismissing a live event keeps it closed
-// (so the 30s poll won't immediately reopen it) until a new quake or manual reopen.
+// (so the 60 s poll won't immediately reopen it) until a new quake or manual reopen.
 function closeQuake() {
-  if (shownEvent && !manualMode) { dismissedBase = eventBase(shownEvent); dismissedRank = severityRank(shownEvent); }
+  if (shownEvent && !manualMode) {
+    dismissed.set(eventBase(shownEvent), severityRank(shownEvent));
+    if (dismissed.size > 8) dismissed.delete(dismissed.keys().next().value);
+  }
   hideQuake();
 }
 
 function renderEmptyQuake() {
-  const banner = document.getElementById("quake-banner");
-  banner.className = "quake-banner i1";
-  document.getElementById("quake-title").textContent = t("quakeInfo");
-  document.getElementById("quake-sub").textContent = "";
-  const badge = document.getElementById("quake-badge");
-  badge.className = "intensity-badge i1";
-  badge.textContent = "—";
-  ["q-epicenter", "q-mag", "q-depth", "q-origin"].forEach((id) => {
-    document.getElementById(id).textContent = "—";
-  });
-  document.getElementById("q-tsunami-row").classList.add("hidden");
-  const regions = document.getElementById("quake-regions");
-  regions.innerHTML = "";
-  const note = document.createElement("div");
-  note.className = "quake-note";
-  note.textContent = t("noQuake");
-  regions.appendChild(note);
-  if (window.QuakeMap) window.QuakeMap.paint([], null);
+  $q("quake-banner").className = "quake-banner report";
+  $q("quake-title").textContent = t("quakeInfo");
+  $q("quake-sub").textContent = t("noQuake");
+  $q("quake-serial").textContent = "";
+  setQuakeBadge(null);
+  $q("quake-caption").textContent = t("maxIntensity");
+  ["q-epicenter", "q-mag", "q-depth", "q-origin"].forEach((id) => { $q(id).textContent = "—"; });
+  ["q-tsunami", "q-here", "q-forecast"].forEach((id) => $q(id).classList.add("hidden"));
+  $q("quake-regions").innerHTML = "";
+  $q("quake-zoom").classList.add("hidden");
+  setQuakeWave(null);
+  paintQuakeMap();
 }
 
-function renderQuake(ev) {
-  const isEew = ev.kind === "eew";
-  const banner = document.getElementById("quake-banner");
-  banner.className = "quake-banner " + scaleClass(ev.maxScale > 0 ? ev.maxScale : (isEew ? 55 : 20));
-  document.getElementById("quake-title").textContent = isEew ? t("eew") : t("quakeInfo");
-  // a 予報 (Wolfx) is not a warning: don't word it like one
-  document.getElementById("quake-sub").textContent =
-    isEew ? t(ev.warn === false ? "eewForecastSub" : "eewSub") : (ev.issueLabel || "");
-
-  const badge = document.getElementById("quake-badge");
-  badge.className = "intensity-badge " + (ev.maxScale > 0 ? scaleClass(ev.maxScale) : "i1");
-  badge.textContent = ev.maxIntensity || "—";
-
-  const hypo = ev.hypocenter || {};
-  document.getElementById("q-epicenter").textContent = hypo.name || "—";
-  document.getElementById("q-mag").textContent = formatMag(hypo.magnitude);
-  document.getElementById("q-depth").textContent = formatDepth(hypo.depth);
-  document.getElementById("q-origin").textContent = formatOrigin(ev.originTime);
-
-  // tsunami row (earthquake reports only, when info exists). Own keys only: an
-  // upstream value like "constructor" would otherwise print a function's source
-  const tsuRow = document.getElementById("q-tsunami-row");
-  const tsuMap = t("tsunamiMap");
-  const tsuLabel = !isEew && Object.prototype.hasOwnProperty.call(tsuMap, ev.tsunami) ? (tsuMap[ev.tsunami] || "") : "";
-  if (tsuLabel) {
-    tsuRow.classList.remove("hidden");
-    document.getElementById("q-tsunami").textContent = tsuLabel;
-  } else {
-    tsuRow.classList.add("hidden");
+// "6弱" as a big 6 and a small 弱: the digit is what must read across the room
+function setQuakeBadge(ev) {
+  const el = $q("quake-badge"), label = (ev && ev.maxIntensity) || "";
+  el.className = "intensity-badge " + (ev && ev.maxScale > 0 ? scaleClass(ev.maxScale) : "i0");
+  el.textContent = label.slice(0, 1) || "—";
+  if (label.length > 1) {
+    const s = document.createElement("small");
+    s.textContent = label.slice(1);
+    el.appendChild(s);
   }
+}
 
-  // 各地の震度 — group prefectures by intensity level (report style)
-  const regions = document.getElementById("quake-regions");
+// Own keys only: an upstream value like "constructor" would print a function's source.
+const ownText = (map, key) => (Object.prototype.hasOwnProperty.call(map, key) && map[key]) || "";
+
+function renderQuake(ev) {
+  const isEew = ev.kind === "eew", hypo = ev.hypocenter || {};
+  // a 予報 (Wolfx) is not a warning: don't word or colour it like one
+  $q("quake-banner").className = "quake-banner " + (isWarning(ev) ? "warning" : isEew ? "forecast" : "report");
+  $q("quake-title").textContent = isEew ? t("eew") : t("quakeInfo");
+  $q("quake-serial").textContent = isEew && ev.report
+    ? t("eewReport").replace("{n}", ev.report) + (ev.final ? " " + t("eewFinal") : "") : "";
+  $q("quake-sub").textContent = isEew ? t(isWarning(ev) ? "eewSub" : "eewForecastSub") : (ev.issueLabel || "");
+
+  setQuakeBadge(ev);
+  $q("quake-caption").textContent = t(isEew ? "maxPredicted" : "maxIntensity");
+  $q("q-epicenter").textContent = hypo.name || "—";
+  $q("q-estimated").classList.toggle("hidden", !hypo.fromEew);     // from the EEW, not measured yet
+  $q("q-mag").textContent = formatMag(hypo.magnitude);
+  $q("q-depth").textContent = formatDepth(hypo.depth);
+  $q("q-origin").textContent = manualMode ? formatOrigin(ev.originTime)
+    : (String(ev.originTime || "").match(/\d\d:\d\d/) || ["—"])[0];       // a takeover is about just now: no date
+
+  // tsunami (earthquake reports only, when info exists). The grade in force comes from
+  // 気象庁's 津波予報; without it a report only says that one is out.
+  const tsu = isEew ? "" : ownText(t("tsunamiGrade"), ev.tsunamiGrade) || ownText(t("tsunamiMap"), ev.tsunami);
+  $q("q-tsunami").textContent = tsu;
+  $q("q-tsunami").className = "q-tsunami " + (!tsu ? "hidden"
+    : ev.tsunamiGrade === "MajorWarning" ? "major" : ev.tsunamiGrade === "Watch" || ev.tsunami === "Watch" ? "watch"
+    : ev.tsunamiGrade || TSUNAMI_TAKEOVER.has(ev.tsunami) ? "warning" : "calm");
+
+  // the forecast this report answers, when it was another one
+  const was = !isEew && ev.forecast && ev.forecast !== ev.maxIntensity ? ev.forecast : "";
+  $q("q-forecast").textContent = was ? t("wasForecast").replace("{s}", was) : "";
+  $q("q-forecast").classList.toggle("hidden", !was);
+
+  renderQuakeRegions(ev);
+  $q("quake-zoom").classList.remove("hidden");
+  setQuakeWave(manualMode ? null : ev);
+  paintQuakeMap();
+  renderHere(ev);
+}
+
+// 各地の震度 — prefectures grouped by intensity level (report style)
+function renderQuakeRegions(ev) {
+  const regions = $q("quake-regions");
   regions.innerHTML = "";
   const groups = {};
   (ev.regions || []).forEach((r) => {
-    if (!r.label) return;
+    if (!r || !r.label) return;
     (groups[r.scale] = groups[r.scale] || { label: r.label, names: [] }).names.push(r.name);
   });
   Object.keys(groups).map(Number).sort((a, b) => b - a).forEach((scale) => {
@@ -289,36 +385,123 @@ function renderQuake(ev) {
     row.appendChild(b); row.appendChild(names);
     regions.appendChild(row);
   });
-
-  if (window.QuakeMap) window.QuakeMap.paint(ev.regions, ev.hypocenter);
 }
 
-function scheduleHide(expiresAt) {
-  clearTimeout(quakeHideTimer);
-  clearInterval(quakeTickTimer);
-  clearTimeout(quakeIdleTimer);   // a live event supersedes any manual browse auto-close
-  const remainingEl = document.getElementById("quake-remaining");
+// ---- this tablet's own city --------------------------------------------------
+function quakeHome() {
+  const c = cities.find((it) => it && it.id === cityId);
+  return c && Number.isFinite(c.lat) && Number.isFinite(c.lon) ? c : null;
+}
+// Its 震度 as {scale, label}, or null when the report does not say.
+function hereScale(ev, c) {
+  const area = c && window.QuakeMap && window.QuakeMap.areaAt ? window.QuakeMap.areaAt(c.lat, c.lon) : "";
+  const hit = area && (ev.areas || []).find((a) => a && a.name === area);
+  return hit ? { scale: hit.scale, label: SCALE_LABEL[hit.scale] || "" } : null;
+}
+function renderHere(ev) {
+  const el = $q("q-here"), c = quakeHome(), hit = hereScale(ev, c);
+  el.classList.toggle("hidden", !hit || !hit.label);
+  if (!hit) return;
+  $q("q-here-name").textContent = `${c.name} ${t(ev.kind === "eew" ? "herePredicted" : "hereFelt")}`;
+  $q("q-here-badge").className = "r-badge " + scaleClass(hit.scale);
+  $q("q-here-badge").textContent = hit.label;
+}
+
+function paintQuakeMap() {
+  if (!window.QuakeMap || !quakeUp()) return;
+  const ev = shownEvent, c = quakeHome(), here = ev && hereScale(ev, c);
+  window.QuakeMap.paint(!ev ? { whole: true, home: c } : {
+    areas: ev.areas, regions: ev.regions, hypo: ev.hypocenter,
+    // this city belongs in the frame while the shaking is on its way, or if it felt it
+    home: c && { lat: c.lat, lon: c.lon, name: c.name, show: !manualMode && (quakeArriveAt !== null || !!here && here.scale >= 20) },
+    whole: quakeWhole, session: manualMode ? null : quakeSession, insets: quakeInsets(),
+  });
+  const zoom = $q("quake-zoom");
+  zoom.classList.toggle("zoomed", !quakeWhole);
+  zoom.setAttribute("aria-label", t(quakeWhole ? "zoomIn" : "zoomOut"));
+}
+
+// The part of the screen the panel and the list cover: the map keeps the quake clear of it.
+function quakeInsets() {
+  const W = overlay.clientWidth, H = overlay.clientHeight, list = $q("quake-recent"), gap = 12;
+  const p = document.querySelector("#quake-overlay .quake-panel").getBoundingClientRect();
+  const l = list.classList.contains("hidden") ? null : list.getBoundingClientRect();
+  if (!W || !p.width) return {};
+  return W > H ? { right: W - p.left + gap, left: l ? l.right + gap : 0 }
+               : { bottom: H - p.top + gap, top: l ? l.bottom + gap : 0 };
+}
+
+// ---- the waves on their way ----------------------------------------------------
+// ev.wave (backend/travel.py) carries how long ago the quake struck as a duration, so
+// the countdown runs on performance.now() and a wrong tablet clock cannot spoil it.
+let quakeArriveAt = null;           // performance.now() of the S wave at this city, or null
+function setQuakeWave(ev) {
+  const w = ev && ev.wave, h = ev && ev.hypocenter;
+  const started = w && Number.isFinite(w.age) ? performance.now() - w.age * 1000 : null;
+  const s = started !== null && w.arrive ? w.arrive[cityId] : undefined;
+  quakeArriveAt = Number.isFinite(s) ? started + s * 1000 : null;
+  if (window.QuakeMap && window.QuakeMap.setWave) {
+    window.QuakeMap.setWave(started === null ? null
+      : { lat: h && h.latitude, lon: h && h.longitude, km: w.km, p: w.p, s: w.s, started });
+  }
+  tickArrival();
+}
+const ARRIVED_MS = 20 * 1000;       // "it is here" stays this long
+function tickArrival() {
+  const el = $q("q-arrival"), left = quakeArriveAt === null ? null : quakeArriveAt - performance.now();
+  const show = left !== null && (left > 0 || left > -ARRIVED_MS && !!shownEvent && shownEvent.kind === "eew");
+  el.classList.toggle("hidden", !show);
+  if (!show) return;
+  const sec = Math.ceil(left / 1000);
+  el.classList.toggle("arrived", sec <= 0);
+  const c = quakeHome();
+  setText($q("q-arrival-label"), `${c ? c.name : ""} ${t(sec > 0 ? "arrivesIn" : "arrived")}`.trim());
+  setText($q("q-arrival-sec"), sec > 0 ? String(sec) : "");
+  setText($q("q-arrival-unit"), sec > 0 ? t("seconds") : "");
+}
+function setText(el, s) { if (el.textContent !== s) el.textContent = s; }
+
+// ---- the hold --------------------------------------------------------------
+// ev.holdFor is a duration, so it runs on this tablet's clock however wrong that is
+// (expiresAt, the server's epoch, only for a server that does not send it).
+const holdMs = (ev) => Math.max(0, ev.holdFor ? ev.holdFor * 1000 : ev.expiresAt * 1000 - Date.now()) || 0;
+let quakeEnd = 0;                   // when the screen now up will close
+function scheduleHide(ev) {
+  stopQuakeCountdown();
+  const hold = holdMs(ev), end = quakeEnd = Date.now() + hold, bar = $q("quake-bar");
+  let shown = null;
   const tick = () => {
-    const left = Math.max(0, Math.round(expiresAt - Date.now() / 1000));
-    remainingEl.textContent = `${t("remaining")} · ${left}s`;
+    tickArrival();
+    const left = Math.max(0, Math.round((end - Date.now()) / 1000));
+    if (left === shown) return;                    // four ticks a second for the arrival; this moves once
+    shown = left;
+    setText($q("quake-remaining"), `${t("remaining")} ${left}s`);
+    bar.style.transform = `scaleX(${(left * 1000 / (hold || 1)).toFixed(3)})`;
     if (left <= 0) hideQuake();
   };
   tick();
-  quakeTickTimer = setInterval(tick, 1000);
-  quakeHideTimer = setTimeout(hideQuake, Math.max(0, expiresAt * 1000 - Date.now()));
+  $q("quake-foot").classList.remove("hidden");
+  quakeTickTimer = setInterval(tick, 250);
+  quakeHideTimer = setTimeout(hideQuake, hold);
 }
-
-function hideQuake() {
+// A manual browse has no hold; a live event supersedes any browse auto-close.
+function stopQuakeCountdown() {
   clearTimeout(quakeHideTimer);
   clearInterval(quakeTickTimer);
   clearTimeout(quakeIdleTimer);
+  $q("quake-foot").classList.add("hidden");
+}
+
+function hideQuake() {
+  stopQuakeCountdown();
   overlay.classList.add("hidden");
-  overlay.classList.remove("is-eew", "is-live");
-  document.getElementById("quake-recent").classList.add("hidden");
-  document.getElementById("quake-toggle").classList.remove("active");
+  overlay.classList.remove("is-eew", "is-warning", "is-live");
+  $q("quake-recent").classList.add("hidden");
+  $q("quake-toggle").classList.remove("active");
   currentQuakeKey = null;
   manualMode = false;
   shownEvent = null;
+  setQuakeWave(null);
   stopQuakeRain();
 }
 
@@ -420,10 +603,10 @@ async function loadRecentQuakes() {
   try {
     const list = await (await fetch("/api/earthquake/recent")).json();
     if (!Array.isArray(list) || !list.length) return;
-    const wasShowing = shownEvent && quakeKey(shownEvent);   // keep the user's pick selected
+    const wasShowing = shownEvent;                           // keep the user's pick selected
     recentQuakes = list;
     if (!manualMode || overlay.classList.contains("hidden")) return;
-    const i = recentQuakes.findIndex((e) => quakeKey(e) === wasShowing);
+    const i = recentQuakes.findIndex((e) => wasShowing && sameQuake(e, wasShowing));
     renderRecentList();
     document.getElementById("quake-recent").classList.remove("hidden");
     selectRecent(i >= 0 ? i : 0);
@@ -435,10 +618,9 @@ async function pollQuake() {
     const ev = await (await fetch("/api/earthquake/current")).json();
     // the server's active() already filters expired events by ITS clock — comparing
     // its epoch against the tablet clock here would mis-drop alerts on a skewed tablet
-    if (ev && ev.kind) {
-      const key = ev.kind + ":" + ev.id + ":" + ev.bulletin;
-      if (key !== currentQuakeKey) handleQuake(ev);
-    }
+    // Not one that is about to end anyway: this tablet's own countdown may have run out
+    // a moment before the server's, and the screen would come back for a second.
+    if (ev && ev.kind && !(ev.holdFor < 5)) handleQuake(ev);
   } catch (_) { /* ignore */ }
 }
 
@@ -461,6 +643,7 @@ async function pollHealth() {
   quakeFeedState = !q ? "down" : q.connected ? "ok" : q.fallbackActive ? "fallback" : "down";
   setFeedBadge();
   markStalePanels(h);
+  checkBuild(h.build);                             // the server was upgraded → reload (app.js)
 }
 
 // The badge reflects the worst of two links: the backend's P2P feed, and THIS
@@ -485,13 +668,14 @@ function setFeedBadge() {
 // lie: it looks exactly like a quiet day. /api/health judges that age (`stale`,
 // three missed refreshes); here the panel is dimmed and labelled. The data stays
 // — last-good is the whole design — but the viewer can tell it is old.
-const STALE_PANELS = {            // feed name in /api/health → the panel it fills
-  "weather":    () => document.getElementById("weather"),
+const STALE_PANELS = {            // feed name in /api/health → the panel(s) it fills
+  "weather":    () => [document.getElementById("today"), document.getElementById("weekly")],
+  "weather.hourly": () => document.getElementById("hourly"),
   "news.ai":    () => document.getElementById("news-ai").closest(".news-col"),
   "news.japan": () => document.getElementById("news-japan").closest(".news-col"),
   "fx":         () => document.getElementById("fx-body").closest(".info-cell"),
   "holiday":    () => document.getElementById("holiday-cell"),
-  "anime":      () => document.getElementById("anime-body").closest(".info-panel"),
+  "anime":      () => document.getElementById("anime-body").closest(".anime-panel"),
 };
 function markStalePanels(health) {
   const down = new Set((health && health.degraded) || []);
@@ -502,11 +686,12 @@ function markStalePanels(health) {
   }
   const feeds = (health && health.feeds) || {};
   Object.keys(STALE_PANELS).forEach((name) => {
-    const el = STALE_PANELS[name]();
-    if (!el) return;
     const stale = !!(feeds[name] && feeds[name].stale);
-    el.classList.toggle("is-stale", stale);
-    if (stale) el.setAttribute("data-stale", t("stale")); else el.removeAttribute("data-stale");
+    [].concat(STALE_PANELS[name]()).forEach((el) => {
+      if (!el) return;
+      el.classList.toggle("is-stale", stale);
+      if (stale) el.setAttribute("data-stale", t("stale")); else el.removeAttribute("data-stale");
+    });
   });
 }
 
@@ -532,7 +717,7 @@ function connectWS() {
     wsOpen = true;
     wsRetryMs = WS_RETRY_MIN_MS;
     setFeedBadge();
-    if (wsWasConnected) loadRecentQuakes();   // refresh the browse list after an outage gap
+    if (wsWasConnected) { loadRecentQuakes(); loadNews(); loadWarnings(); }   // pushes sent during the gap are gone
     wsWasConnected = true;
   };
   sock.onmessage = (e) => {
@@ -540,7 +725,11 @@ function connectWS() {
     try {
       const m = JSON.parse(e.data);
       if (m.type === "earthquake") handleQuake(m.event);
-      else if (m.type === "alerts") loadNews();   // severe alerts changed → refresh the pinned rows now
+      else if (m.type === "alerts") {             // severe alerts changed: the banner at once, the rows as they load
+        renderAlertBanner(m.items);
+        loadNews();
+      }
+      else if (m.type === "warnings") loadWarnings();   // 気象警報 changed for some city
     } catch (_) { /* ignore */ }
   };
   sock.onclose = () => {

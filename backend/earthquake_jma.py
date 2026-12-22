@@ -14,13 +14,14 @@ including P2P's "YYYY/MM/DD HH:MM:SS" originTime, so quake_key() de-duplicates t
 same quake across the two sources.
 """
 import datetime
+import math
 import re
 import xml.etree.ElementTree as ET
 
 import httpx
 
 from condget import get_if_changed
-from earthquake import ISSUE_LABEL, scale_label
+from earthquake import ISSUE_LABEL, _areas_from, scale_label
 
 UA = {"User-Agent": "hiyori/1.0"}
 
@@ -43,6 +44,7 @@ JMA_INTENSITY = {"1": 10, "2": 20, "3": 30, "4": 40, "5-": 45,
 
 # 固定付加文 codes on a 地震情報; anything else leaves the tsunami row hidden.
 TSUNAMI_BY_TEXT = [
+    ("津波警報等", "Warning"),        # 「津波警報等（大津波警報・津波警報あるいは津波注意報）を発表中」: grade unknown, as in P2P's
     ("大津波警報", "MajorWarning"),
     ("津波警報", "Warning"),
     ("津波注意報", "Watch"),
@@ -68,6 +70,14 @@ def _origin_time(iso):
     except ValueError:
         return ""
     return dt.strftime("%Y/%m/%d %H:%M:%S")
+
+
+def _epoch(iso):
+    """JMA's '2026-08-05T18:09:00+09:00' in epoch seconds; 0 when unreadable."""
+    try:
+        return datetime.datetime.fromisoformat((iso or "").strip()).timestamp()
+    except ValueError:
+        return 0
 
 
 def _quake_time(quake):
@@ -135,10 +145,12 @@ def parse_report(xml_bytes):
         try:
             magnitude = float(quake.findtext(EB + "Magnitude"))
         except (TypeError, ValueError):
+            pass
+        if not math.isfinite(magnitude):  # JMA writes "NaN" for M不明 and for M8超; as JSON that breaks every tablet
             magnitude = -1
 
-    # Per-prefecture intensities, same grouping the P2P path produces.
-    regions, max_scale = [], -1
+    # Per-prefecture and per-area intensities, same grouping the P2P path produces.
+    regions, areas, max_scale = [], [], -1
     obs = body.find(BODY + "Intensity/" + BODY + "Observation")
     if obs is not None:
         max_scale = _intensity_scale(obs.findtext(BODY + "MaxInt"))
@@ -147,6 +159,8 @@ def parse_report(xml_bytes):
             name = (pref.findtext(BODY + "Name") or "").strip()
             if name and scale > 0:
                 regions.append({"name": name, "scale": scale, "label": scale_label(scale)})
+            areas += [((a.findtext(BODY + "Name") or "").strip(), _intensity_scale(a.findtext(BODY + "MaxInt")))
+                      for a in pref.findall(BODY + "Area")]
     regions.sort(key=lambda r: r["scale"], reverse=True)
 
     return {
@@ -166,8 +180,10 @@ def parse_report(xml_bytes):
         "maxIntensity": scale_label(max_scale),
         "tsunami": _tsunami(body),
         "regions": regions,
+        "areas": _areas_from(areas),
         "cancelled": info_type == "取消",
         "source": "jma",                  # so /api/health and the UI can say where it came from
+        "issued": _epoch(head.findtext(HEAD + "ReportDateTime")),
     }
 
 
@@ -222,7 +238,9 @@ async def fetch_reports(feed_url, seen, limit=3, cond=None):
                 rep = await client.get(url)
                 rep.raise_for_status()
             except Exception:
-                continue                  # left unseen on purpose: the next poll retries it
+                if cond is not None:
+                    cond.clear()          # left unseen on purpose, and the next poll must
+                continue                  # not be told "304, nothing new": it retries this one
             seen.add(url)                 # downloaded — a parse failure is deterministic, don't retry
             try:
                 event = parse_report(rep.content)
