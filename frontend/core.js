@@ -66,7 +66,7 @@ function formatWeekday() {
 function buildClockFormatters() {
   clockFmt = {
     time: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit", hour12: false }),
-    date: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", month: "long", day: "numeric" }),
+    date: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", month: "short", day: "numeric" }),
     wd: new Intl.DateTimeFormat(locale, { timeZone: "Asia/Tokyo", weekday: "short" }),
   };
 }

@@ -168,6 +168,18 @@ test("today card falls back to hourly only when JMA has no high/low", async (t) 
   assert.ok(!txt("today").includes("40°"), "used a point from after midnight");
 });
 
+test("any chance of rain but 0 is coloured, more so the likelier it is", async (t) => {
+  const { w, ev } = boot(t);
+  await settle();
+  const pops = [0, 10, 40, 100].map((pop, i) => ({ from: i * 6, to: i * 6 + 6, pop }));
+  const day = (pop) => ({ date: "2099-01-01", icon: "sun", tempMax: 1, tempMin: 0, pop });
+  ev(`renderWeather({city:"x",today:{icon:"sun",text:"晴れ 後くもり",pops:${JSON.stringify(pops)}},weekly:${JSON.stringify([0, 20, 30, 50].map(day))}})`);
+  const classes = (sel) => [...w.document.querySelectorAll(sel)].map((e) => e.className.split(" ").pop());
+  assert.deepEqual(classes("#today .t-pop"), ["pop-0", "pop-lo", "pop-mid", "pop-hi"]);
+  assert.deepEqual(classes("#weekly .d-pop"), ["pop-0", "pop-lo", "pop-mid", "pop-hi"]);
+  assert.deepEqual([...w.document.querySelectorAll("#today .t-text span")].map((e) => e.textContent), ["晴れ", "後くもり"]);
+});
+
 // ---------------------------------------------------------------------- XSS
 test("the anime panel lists only what is still to come (or on air)", async (t) => {
   const { ev, txt } = boot(t);

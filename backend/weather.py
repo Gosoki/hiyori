@@ -201,6 +201,23 @@ async def fetch_weather(cfg, weekly_count=6):
     return result
 
 
+_SKY = ("晴れ", "くもり", "雨", "雪", "みぞれ", "霧")
+_PARTICLES = {"か", "で", "を", "も", "の", "と", "に", "から", "まで", "または", "まじり"}
+
+
+def _phrases(raw):
+    """JMA puts a full-width space after every word (「昼前　から　時々　くもり」), which
+    reads awkwardly; with none at all a long text is one unbroken run. Keep only the
+    ones where a new phrase begins: after a kind of weather, and before 所により."""
+    out = prev = ""
+    for word in raw.split():
+        if prev and (word.startswith("所により") or (prev.endswith(_SKY) and word not in _PARTICLES)):
+            out += " "
+        out += word
+        prev = word
+    return out
+
+
 def _parse(data, cfg, today=None):
     """`today` (ISO date, JST) is injectable so a captured response can be parsed
     as of the day it was captured — otherwise every fixture goes stale the day
@@ -221,9 +238,7 @@ def _parse(data, cfg, today=None):
         return v[i] if i < len(v) else ""
     code0 = pick("weatherCodes") or ""                       # element may be null
     icon0, short0 = _icon(code0)
-    # JMA separates the text with full-width spaces at odd points (e.g. around
-    # "まで"), which reads awkwardly. Japanese has no spaces — drop them entirely.
-    text0 = (pick("weathers") or "").replace("　", "").replace(" ", "").strip() or short0
+    text0 = _phrases(pick("weathers") or "") or short0
     tmax, tmin = _today_temps(ts, cfg, today)
 
     result = {

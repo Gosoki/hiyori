@@ -85,6 +85,19 @@ def test_full_width_spaces_are_stripped_from_the_forecast_text(jma_tokyo, cfg):
     assert "　" not in W._parse(jma_tokyo, cfg)["today"]["text"]
 
 
+@pytest.mark.parametrize("raw, shown", [      # all as 気象庁 wrote them, 2026-12-22 17:00
+    ("晴れ　昼前　から　時々　くもり　所により　夜遅く　雨", "晴れ 昼前から時々くもり 所により夜遅く雨"),
+    ("くもり　夕方　一時　雪か雨", "くもり 夕方一時雪か雨"),
+    ("くもり　昼前　まで　時々　雨　所により　雷を伴う", "くもり 昼前まで時々雨 所により雷を伴う"),
+    ("晴れ　後　くもり　夜遅く　雨　新島　では　夜　雷を伴う", "晴れ 後くもり 夜遅く雨 新島では夜雷を伴う"),
+    ("くもり　所により　雨　で　雷を伴う", "くもり 所により雨で雷を伴う"),
+    ("雨か雪　夜　くもり", "雨か雪 夜くもり"),
+    ("晴れ", "晴れ"), ("", ""),
+])
+def test_the_forecast_text_is_spaced_by_phrase(raw, shown):
+    assert W._phrases(raw) == shown
+
+
 # --------------------------------------------------------------------------
 # Area matching — the codes come from two different code spaces
 # --------------------------------------------------------------------------
@@ -169,7 +182,7 @@ def test_after_midnight_the_card_shows_today_not_last_night(cfg):
                     "weathers": ["雨　夜のはじめ頃　くもり", "くもり　昼前　から　夕方　晴れ", "くもり　時々　晴れ"]}]},
     ]}]
     assert W._parse(data, cfg, today="2026-12-15")["today"]["code"] == "201"
-    assert W._parse(data, cfg, today="2026-12-15")["today"]["text"] == "くもり昼前から夕方晴れ"
+    assert W._parse(data, cfg, today="2026-12-15")["today"]["text"] == "くもり 昼前から夕方晴れ"
     assert W._parse(data, cfg, today="2026-12-14")["today"]["code"] == "302", "evening: tonight is today"
     data[0]["timeSeries"][0]["areas"][0]["weatherCodes"] = ["302"]              # short list: no IndexError
     assert W._parse(data, cfg, today="2026-12-15")["today"]["code"] == ""

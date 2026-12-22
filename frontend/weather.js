@@ -42,8 +42,8 @@ function hourlyTempsUntilMidnight() {
 }
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
-// how much a 降水確率 should stand out: most days are "20%", which nobody needs to see
-const popClass = (pop) => (pop >= 50 ? "pop-hi" : pop >= 30 ? "pop-mid" : "pop-lo");
+// how much a 降水確率 should stand out: anything but 0 is coloured, more so the likelier it is
+const popClass = (pop) => (pop >= 50 ? "pop-hi" : pop >= 30 ? "pop-mid" : pop > 0 ? "pop-lo" : "pop-0");
 const WIND_WORTH_SAYING = 5;   // m/s; below this it is just weather
 
 // The header, the banner and the warnings sheet all read this label, so it follows the
@@ -112,11 +112,11 @@ function renderWeather(data) {
       `<div class="t-icon">${wxIcon(today.icon)}</div>` +
       (now ? `<div class="t-now">${now.temp.toFixed(1).replace(/\.\d$/, `<span class="dec">$&</span>`)}<span class="deg">°</span></div>` : "") +
       `<div class="t-side">` +
-        `<div class="t-temps"><span class="hi">${temp(tMax)}</span> / <span class="lo">${temp(tMin)}</span></div>` +
+        `<div class="t-temps"><span class="hi">${temp(tMax)}</span><span class="t-sep"> / </span><span class="lo">${temp(tMin)}</span></div>` +
         air.map((s) => `<div class="t-air">${escapeHtml(s)}</div>`).join("") +
       `</div>` +
     `</div>` +
-    `<div class="t-text" lang="ja">${escapeHtml(today.text || "")}</div>` +
+    `<div class="t-text" lang="ja">${String(today.text || "").split(" ").map((s) => `<span>${escapeHtml(s)}</span>`).join(" ")}</div>` +
     (pops.length
       ? `<div class="t-pops">${uiIcon("umbrella")}` + pops.map((p) =>
           `<div class="t-pop ${popClass(p.pop)}"><span class="p-h">${Number(p.from)}–${Number(p.to)}</span>` +
