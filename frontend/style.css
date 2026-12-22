@@ -219,10 +219,11 @@ button.chip { cursor: pointer; }
 .t-icon { flex: 0 1 auto; min-width: 0; font-size: clamp(44px, min(10.4vmin, 7vw), 144px); line-height: 1; }
 .t-icon .wx { max-width: 100%; }
 .t-main > :not(.t-icon) { flex: 0 0 auto; }
-.t-now { font-family: var(--num); font-size: clamp(40px, min(10vmin, 6.8vw), 144px); font-weight: 600; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.t-now { margin: 0 auto; font-family: var(--num); font-size: clamp(40px, min(10vmin, 6.8vw), 144px); font-weight: 600; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .t-now .deg { font-size: 0.45em; vertical-align: 0.75em; font-weight: 500; }
 /* high above low, in the weekly strip's colours; side by side when there is no reading */
-.t-side { margin-left: auto; text-align: right; }
+.t-side { text-align: right; }
+.no-now .t-side { margin-left: auto; }
 .t-temps { font-family: var(--num); font-size: clamp(20px, min(3.9vmin, 2.6vw), 56px); font-weight: 700; line-height: 1.08; white-space: nowrap; color: var(--text-dim); }
 .t-main:not(.no-now) .t-temps { display: flex; flex-direction: column; }
 .t-main:not(.no-now) .t-sep { display: none; }
@@ -297,7 +298,6 @@ button.chip { cursor: pointer; }
 }
 .hourly.is-dry { grid-template-rows: auto auto clamp(38px, 7.4vmin, 104px); }
 .h-bg.night { background: rgba(0, 0, 0, 0.22); }
-.h-bg.now { background: rgba(255, 255, 255, 0.07); }
 .hour-time { padding-top: clamp(4px, 0.8vmin, 12px); font-family: var(--num); font-size: var(--fs-xs); color: var(--text-dim); text-align: center; }
 .hour-time.now { color: var(--text); font-weight: 700; }
 .hour-icon { display: flex; justify-content: center; font-size: clamp(18px, 3.4vmin, 48px); padding-top: clamp(1px, 0.4vmin, 6px); }

@@ -212,7 +212,7 @@ function renderHourly(list) {
     return c;
   };
   hours.forEach((h, i) => {
-    put("h-bg" + (i === 0 ? " now" : "") + (h.night ? " night" : ""), i + 1, "1 / -1");
+    put("h-bg" + (h.night ? " night" : ""), i + 1, "1 / -1");
   });
   if (known.length > 1) {
     const pts = temps.map((v, i) => (v === null ? null : [i * 100 + 50, 100 - level(v) * 100])).filter(Boolean);
