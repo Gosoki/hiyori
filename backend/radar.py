@@ -52,15 +52,18 @@ BASE_TILE = "https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png"
 # 予報 run is "immed" (the 10-minute runs, +1..+6 h) or "none" (hourly, +7..+15 h).
 MEMBERS = {"nowc": {"none"}, "rasrf": {"none", "immed"}}
 
+POINT_ZOOM = 10          # the nowcast's finest: its 250-m mesh is ~2 px a side
 FRAMES_TTL = 60          # s; JMA adds a nowcast every 5 min, the tablet asks on open
 MAX_LIST_AGE = 60 * 60   # s; a newest observation older than this is last-good from a past outage, not 実況
 FETCH_TIMEOUT = 15       # s, hard cap on one upstream fetch, connect to last byte
-HOST_COOLDOWN = 30       # s a host that timed out / refused is answered 502 without asking it
+HOST_COOLDOWN = 30       # s a host that keeps timing out / refusing is answered 502 without asking it
+HOST_FAILURES = 3        # that many in a row; one slow tile among hundreds is not an outage
 MAX_BODY = 2 * 1024 * 1024        # a real tile is ≤ ~150 KB; anything bigger is not one
 CACHE_BYTES = 32 * 1024 * 1024    # all tiles, base + rain, together
 ENTRY_OVERHEAD = 256     # bytes charged per entry on top of the body (key, tuple, dict slot)
 NEGATIVE_TTL = 60        # s an upstream 404 is remembered (an incomplete run fills in later)
 IMAGE_MAX_AGE = 86400    # browser cache for a stitched image: keyed by city/size/run times, never changes
+MAX_HOLES = 0.25         # share of a rain frame's tiles that may be 404; more means it is not published yet
 RASRF_RUN_HOURS = 6      # a complete 10-minute 降水短時間予報 run reaches +6 h
 QUAKE_MIN_GAP = datetime.timedelta(minutes=30)   # quake-map outlook: an hourly run's frame this close after the last 10-minute one is skipped
 
@@ -299,7 +302,7 @@ def rain_tile_url(product, member, basetime, validtime, z, x, y):
         return None
     if not (_STAMP.fullmatch(basetime) and _STAMP.fullmatch(validtime)):
         return None
-    if not _tile_ok(z, x, y, (config.RADAR_ZOOM, config.RADAR_QUAKE_ZOOM)):
+    if not _tile_ok(z, x, y, (config.RADAR_ZOOM, config.RADAR_QUAKE_ZOOM, POINT_ZOOM)):
         return None
     return RAIN_TILE[product].format(basetime=basetime, member=member, validtime=validtime,
                                      z=int(z), x=int(x), y=int(y))
@@ -343,6 +346,11 @@ class TileCache:
             _, old = self.entries.popitem(last=False)
             self.bytes -= old[3]
 
+    def left(self, url):
+        """Seconds until the entry expires; 0 for one that never does."""
+        ent = self.entries.get(url)
+        return max(1, int(ent[2] - time.monotonic())) if ent and ent[2] else 0
+
     def _drop(self, url):
         old = self.entries.pop(url, None)
         if old:
@@ -357,6 +365,7 @@ cache = TileCache(CACHE_BYTES)
 _inflight = {}        # url / image key -> Task; concurrent misses for one share one job
 _failing = False      # log upstream trouble on the transition only
 _down_until = {}      # upstream host -> monotonic time its cooldown ends
+_failures = {}        # upstream host -> transport failures in a row
 
 
 async def _download(url):
@@ -393,14 +402,16 @@ async def _fetch_tile(url):
     try:
         status, body = await asyncio.wait_for(_download(url), FETCH_TIMEOUT)
     except (httpx.TransportError, asyncio.TimeoutError) as e:
-        # unreachable / hanging host, not a per-tile answer: fail fast for a while
-        _down_until[host] = time.monotonic() + HOST_COOLDOWN
+        _failures[host] = _failures.get(host, 0) + 1
+        if _failures[host] >= HOST_FAILURES:     # unreachable / hanging host: fail fast for a while
+            _down_until[host] = time.monotonic() + HOST_COOLDOWN
         _note(False, url, f"{type(e).__name__}: {e}"[:200])
         return 502, b""
     except Exception as e:                       # noqa: BLE001 - per-tile trouble (oversized body…) → 502
         _note(False, url, f"{type(e).__name__}: {e}"[:200])
         return 502, b""
     _down_until.pop(host, None)
+    _failures.pop(host, None)
     if status == 404:
         cache.put(url, 404, b"", ttl=NEGATIVE_TTL)
         _note(True, url)
@@ -431,6 +442,67 @@ async def _shared(key, job):
     # shield: a tablet that gives up (navigates away, closes the overlay) cancels
     # its own wait, not the job the other waiters — and the cache — depend on.
     return await asyncio.shield(task)
+
+
+# ---------------------------------------------------------------------------
+# Rain over one point, for the next hour ("rain in 20 min" on the dashboard)
+# ---------------------------------------------------------------------------
+# hrpns tile colour -> mm/h, the lower edge of JMA's class (the lightest is 0–1)
+RAIN_CLASSES = {(242, 242, 255): 0.5, (160, 210, 255): 1, (33, 140, 255): 5, (0, 65, 255): 10,
+                (250, 245, 0): 20, (255, 153, 0): 30, (255, 40, 0): 50, (180, 0, 104): 80}
+POINT_STEP_MIN = 10      # the nowcast is 5-minutely; every other frame is enough here, at half the requests
+POINT_RADIUS = 4         # px around the point (~500 m)
+POINT_MAX_AGE = 30 * 60  # s; an older observation cannot say anything about the next hour
+
+
+def _rain_at(png, px, py):
+    """mm/h around pixel (px, py) of an hrpns tile: what at least a quarter of the
+    window has, so one stray echo is not "rain"."""
+    im = Image.open(io.BytesIO(png)).convert("RGBA")
+    box = (max(0, px - POINT_RADIUS), max(0, py - POINT_RADIUS),
+           min(256, px + POINT_RADIUS + 1), min(256, py + POINT_RADIUS + 1))
+    data = im.crop(box).tobytes()
+    mm = sorted((RAIN_CLASSES.get(tuple(data[i:i + 3]), 0) if data[i + 3] else 0
+                 for i in range(0, len(data), 4)), reverse=True)
+    return mm[len(mm) // 4]
+
+
+async def fetch_point(cfg):
+    """[{"ts": epoch s, "mm": mm/h}] over the city: the newest nowcast observation, then
+    its forecast every POINT_STEP_MIN to +60 min."""
+    n1, n2 = await asyncio.gather(_get_json(N1_URL), _get_json(N2_URL))
+    layers = {}
+    for e in n1 + n2:                    # per valid time the newest run, i.e. the observation once there is one
+        t, b = _parse(e.get("validtime")), _parse(e.get("basetime"))
+        if t and b and "hrpns" in (e.get("elements") or []):
+            if t not in layers or b > layers[t][0]:
+                layers[t] = (b, e["basetime"], e["validtime"])
+    observed = [t for t, (b, _, _) in layers.items() if b == t]
+    if not observed:
+        raise ValueError("no observed nowcast frames")
+    start, step = max(observed), datetime.timedelta(minutes=POINT_STEP_MIN)
+    fx = (cfg["lon"] + 180.0) / 360.0 * (1 << POINT_ZOOM)
+    fy = _merc_y(cfg["lat"], 1 << POINT_ZOOM)
+    x, y = int(fx), int(fy)
+    times = [t for t in (start + step * i for i in range(7)) if t in layers]
+    urls = [rain_tile_url("nowc", "none", layers[t][1], layers[t][2], str(POINT_ZOOM), str(x), str(y)) for t in times]
+    tiles = await asyncio.gather(*(get_tile(u) for u in urls))
+    out = []
+    for t, url, (status, body) in zip(times, urls, tiles):
+        if status == 200:
+            try:
+                mm = await asyncio.to_thread(_rain_at, body, int((fx - x) * 256), int((fy - y) * 256))
+            except Exception:
+                cache._drop(url)                 # passed the PNG check but won't decode: fetch it afresh next time
+                raise
+            out.append({"ts": int(t.timestamp()), "mm": mm})
+    if not out or out[0]["ts"] != int(start.timestamp()):
+        raise ValueError("the newest observation has no tile")
+    return out
+
+
+def point_is_current(points, now=None):
+    return bool(points) and (now or time.time()) - points[0]["ts"] <= POINT_MAX_AGE
 
 
 # ---------------------------------------------------------------------------
@@ -498,21 +570,27 @@ def _view_grid(lat, lon, w, h):
 
 
 async def _tiles(urls, blank_404):
-    """{(i, j): PNG bytes} for the grid's tiles that exist. A None url (outside the
-    served area) is simply absent; so is an upstream 404 when `blank_404` (a base
-    map has no tile for open sea). Anything else fails the image — a rain 404
-    included: JMA serves every tile of a published frame over Japan (a 200, empty
-    when dry), so a 404 means the frame is not fully out yet, and an image made
-    from it would be cached as "dry" for a day."""
+    """({(i, j): PNG bytes} for the grid's tiles that exist, whether any is still owed).
+
+    A None url (outside the served area) is simply absent; so is an upstream 404 when
+    `blank_404` (a base map has no tile for open sea). A rain frame normally has every
+    tile over Japan (a 200, empty when dry). Many 404s mean it is not out yet and fail
+    the image; a few leave a hole in it — one lost sea tile must not take the frame
+    away — but such an image is only kept briefly, never cached as "dry" for a day.
+    Any other answer fails the image."""
     keys = list(urls)
     got = await asyncio.gather(*(get_tile(urls[k]) if urls[k] else _absent() for k in keys))
-    out = {}
+    out, holes = {}, 0
     for k, (status, body) in zip(keys, got):
         if status == 200:
             out[k] = body
-        elif status != 404 or not blank_404:
+        elif status != 404:
             raise ImageFailed()
-    return out
+        elif urls[k] and not blank_404:
+            holes += 1
+    if holes > len(keys) * MAX_HOLES:
+        raise ImageFailed()
+    return out, holes > 0
 
 
 async def _absent():
@@ -584,11 +662,12 @@ def _make_quake_rain(tiles, x0, y0, cols, rows):
 
 
 async def _stitch(urls, make, *args, blank_404=False):
-    """Fetch the grid's tiles, then make(tiles, *args) in a worker thread (Pillow
-    work must not hold up the event loop the earthquake push runs on)."""
-    tiles = await _tiles(urls, blank_404)
+    """(image bytes, whether it has holes): fetch the grid's tiles, then make(tiles,
+    *args) in a worker thread (Pillow work must not hold up the event loop the
+    earthquake push runs on)."""
+    tiles, holes = await _tiles(urls, blank_404)
     try:
-        return await asyncio.to_thread(make, tiles, *args)
+        return await asyncio.to_thread(make, tiles, *args), holes
     except BadTile as e:
         cache._drop(urls[e.key])                 # passed the PNG check but won't decode: fetch it afresh next time
         log.warning("radar: undecodable tile %s", urls[e.key])
@@ -596,22 +675,23 @@ async def _stitch(urls, make, *args, blank_404=False):
 
 
 async def _image(key, make):
-    """(status, body) for a stitched image: cached once made; a failed tile → 502,
-    not cached, so the next ask tries again."""
+    """(status, body, seconds a browser may keep it) for a stitched image: cached once
+    made, one with holes only for NEGATIVE_TTL; a failed tile → 502, not cached, so
+    the next ask tries again."""
     hit = images.get(key)
     if hit:
-        return hit
+        return hit[0], hit[1], images.left(key) or IMAGE_MAX_AGE
 
     async def job():
         try:
-            body = await make()
+            body, holes = await make()
         except ImageFailed:
-            return 502, b""
+            return 502, b"", 0
         except Exception as e:                   # noqa: BLE001 - an undecodable tile, …
             log.warning("radar: image %s failed (%s: %s)", key, type(e).__name__, str(e)[:200])
-            return 502, b""
-        images.put(key, 200, body)
-        return 200, body
+            return 502, b"", 0
+        images.put(key, 200, body, ttl=NEGATIVE_TTL if holes else None)
+        return 200, body, NEGATIVE_TTL if holes else IMAGE_MAX_AGE
     return await _shared(key, job)
 
 
@@ -621,7 +701,7 @@ def _rain_layer_ok(product, member, basetime, validtime):
 
 
 async def view_base(lat, lon, w, h):
-    """(status, JPEG) — the dark base map of a w×h city view."""
+    """(status, JPEG, max-age) — the dark base map of a w×h city view."""
     grid, crop = _view_grid(lat, lon, w, h)
     x0, y0, cols, rows = grid
     z = config.RADAR_ZOOM
@@ -633,9 +713,9 @@ async def view_base(lat, lon, w, h):
 
 
 async def view_rain(lat, lon, w, h, product, member, basetime, validtime):
-    """(status, PNG) — one frame's rain over a w×h city view; 404 if the layer is invalid."""
+    """(status, PNG, max-age) — one frame's rain over a w×h city view; 404 if the layer is invalid."""
     if not _rain_layer_ok(product, member, basetime, validtime):
-        return 404, b""
+        return 404, b"", 0
     grid, crop = _view_grid(lat, lon, w, h)
     x0, y0, cols, rows = grid
     z = config.RADAR_ZOOM
@@ -648,9 +728,9 @@ async def view_rain(lat, lon, w, h, product, member, basetime, validtime):
 
 
 async def quake_rain(member, basetime, validtime):
-    """(status, PNG) — one hour of 降水短時間予報 over QUAKE_BOX for the earthquake map."""
+    """(status, PNG, max-age) — one hour of 降水短時間予報 over QUAKE_BOX for the earthquake map."""
     if not _rain_layer_ok("rasrf", member, basetime, validtime):
-        return 404, b""
+        return 404, b"", 0
     z = config.RADAR_QUAKE_ZOOM
     w_, s_, e_, n_ = QUAKE_BOX
     x0, x1 = _tile_x(w_, z), _tile_x(e_, z)

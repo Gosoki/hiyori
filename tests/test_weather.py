@@ -5,8 +5,13 @@ weather/precipitation, AMeDAS observatory codes for temperature) and drops today
 high/low partway through the day. Both have produced visible wrong numbers on the
 dashboard, so both are pinned here.
 """
+import asyncio
 import datetime
+import pathlib
+import re
+import types
 
+import httpx
 import pytest
 
 import weather as W
@@ -22,6 +27,30 @@ def cfg():
 # The JMA fixtures were captured on this day; parse them AS OF that day, or the
 # weekly strip (which drops today and the past) empties as soon as the fixture ages.
 CAPTURED = "2026-08-05"
+
+
+@pytest.fixture
+def at(monkeypatch):
+    """at("2026-12-23T00:03") pins weather.py's clock (JST). Half of the module turns on
+    the time of day: tests that read the wall clock passed at noon and failed at 00:03."""
+    def pin(iso):
+        now = datetime.datetime.fromisoformat(iso).replace(tzinfo=W.JST)
+
+        class Frozen(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+        monkeypatch.setattr(W, "datetime", types.SimpleNamespace(
+            datetime=Frozen, date=datetime.date, timedelta=datetime.timedelta, timezone=datetime.timezone))
+        return now
+    return pin
+
+
+def serve(monkeypatch, handler):
+    """Answer weather.py's requests with handler(request) -> httpx.Response."""
+    real = httpx.AsyncClient
+    monkeypatch.setattr(W.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
 
 
 # --------------------------------------------------------------------------
@@ -42,14 +71,13 @@ def test_parses_real_responses(city):
             assert day[key] is None or isinstance(day[key], int)
 
 
-def test_weekly_never_includes_today_or_the_past(jma_tokyo, cfg):
+def test_weekly_never_includes_today_or_the_past(jma_tokyo, cfg, at):
     out = W._parse(jma_tokyo, cfg, today=CAPTURED)
     assert out["weekly"], "fixture should yield a weekly strip as of its capture day"
     assert all(d["date"] > CAPTURED for d in out["weekly"])
-    # and parsed as of today (the production path) it must simply not raise
-    live = W._parse(jma_tokyo, cfg)
-    today = datetime.datetime.now(W.JST).date().isoformat()
-    assert all(d["date"] > today for d in live["weekly"])
+    # production passes no `today`: the JST clock decides, also when UTC is a day behind
+    at("2026-08-07T00:03")
+    assert [d["date"] for d in W._parse(jma_tokyo, cfg)["weekly"]][0] == "2026-08-08"
 
 
 def test_full_width_spaces_are_stripped_from_the_forecast_text(jma_tokyo, cfg):
@@ -120,12 +148,14 @@ def test_todays_forecast_slot_is_not_a_low(cfg):
     Taking min() of them put "20° / 20°" on the card all day."""
     data = [{"timeSeries": [
         {"areas": [{"area": {"code": cfg["class10_code"]}, "weatherCodes": ["100"], "weathers": ["晴れ"]}]},
-        {"areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["0"]}], "timeDefines": ["2026-12-01T12:00"]},
-        {"timeDefines": ["2026-12-01T09:00", "2026-12-01T00:00", "2026-12-02T00:00", "2026-12-02T09:00"],
+        {"areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["0"]}],
+         "timeDefines": ["2026-12-01T12:00:00+09:00"]},
+        {"timeDefines": ["2026-12-01T09:00:00+09:00", "2026-12-01T00:00:00+09:00",
+                         "2026-12-02T00:00:00+09:00", "2026-12-02T09:00:00+09:00"],
          "areas": [{"area": {"name": "東京", "code": "44132"}, "temps": ["20", "20", "8", "17"]}]},
     ]}]
     out = W._parse(data, cfg, today="2026-12-01")
-    assert (out["today"]["tempMax"], out["today"]["tempMin"]) == (20, None)
+    assert (out["today"]["tempMax"], out["today"]["forecastMin"]) == (20, None)
     assert W._station_code(data, cfg) == "44132"
     assert W._shortterm_temps(data[0]["timeSeries"], cfg)["2026-12-02"] == (17, 8), "tomorrow's real low lost"
 
@@ -150,10 +180,11 @@ def test_station_code_comes_from_the_forecast_itself(jma_tokyo, cfg):
     assert W._station_code([{"timeSeries": []}], cfg) is None
 
 
+NOTHING = {"now": None, "max": None, "min": None}
+
+
 def _amedas(latest, point=None, fail=False):
     """A fake httpx client serving latest_time.txt and one station file."""
-    import httpx
-
     class Resp:
         def __init__(self, text="", payload=None):
             self.text, self._payload = text, payload
@@ -177,37 +208,86 @@ def _amedas(latest, point=None, fail=False):
     return Client()
 
 
-def _now(h, m):
-    return datetime.datetime.now(W.JST).replace(hour=h, minute=m, second=0, microsecond=0)
-
-
 @pytest.mark.parametrize("raw,expect", [(5.2, 5), (5.5, 6), (-2.5, -2), (-0.4, 0)])
-def test_observed_reads_the_newest_slot(raw, expect):
-    import asyncio
-    t = _now(15, 50)
-    c = _amedas(t.isoformat(), {f"{t:%Y%m%d}154000": {"minTemp": [99.0, 0], "maxTemp": [-99.0, 0]},
-                                f"{t:%Y%m%d}155000": {"temp": [17.1, 0], "minTemp": [raw, 0], "maxTemp": [20.7, 0]}})
-    assert asyncio.run(W._observed(c, "44132")) == (21, expect)
-    assert c.asked[-1].endswith(f"/point/44132/{t:%Y%m%d}_15.json"), "wrong 3-hour file"
+def test_observed_reads_the_newest_slot(at, raw, expect):
+    t = at("2026-12-23T15:50")
+    c = _amedas(t.isoformat(), {
+        "20261223154000": {"temp": [1.0, 0], "minTemp": [99.0, 0], "maxTemp": [-99.0, 0]},
+        "20261223155000": {"temp": [17.1, 0], "humidity": [43, 0], "wind": [2.6, 0],
+                           "minTemp": [raw, 0], "maxTemp": [20.7, 0]}})
+    assert asyncio.run(W._observed(c, "44132")) == {
+        "now": {"temp": 17.1, "humidity": 43, "wind": 2.6, "time": "15:50"}, "max": 21, "min": expect}
 
 
-def test_observed_gives_up_quietly():
-    import asyncio
-    t = _now(15, 50)
-    none = (None, None)
+@pytest.mark.parametrize("now,slot,block,extremes", [
+    ("2026-12-23T00:03", "2026-12-22T23:50", "20261222_21", False),   # still yesterday's slot
+    ("2026-12-23T00:13", "2026-12-23T00:00", "20261223_00", False),   # JMA's day ends at 24:00
+    ("2026-12-23T00:23", "2026-12-23T00:10", "20261223_00", True),
+    ("2026-12-23T08:59", "2026-12-23T08:50", "20261223_06", True),
+    ("2026-12-23T15:00", "2026-12-23T14:50", "20261223_12", True),
+    ("2027-01-01T00:03", "2026-12-31T23:50", "20261231_21", False),
+])
+def test_yesterdays_extremes_are_never_todays(at, now, slot, block, extremes):
+    """Just after midnight the newest slot still carries the day that ended; its
+    temperature is current all the same."""
+    at(now)
+    t = datetime.datetime.fromisoformat(slot)
+    c = _amedas(f"{slot}:00+09:00", {f"{t:%Y%m%d%H%M}00": {"temp": [3.4, 0], "minTemp": [1.2, 0], "maxTemp": [9.9, 0]}})
+    out = asyncio.run(W._observed(c, "44132"))
+    assert c.asked[-1].endswith(f"/point/44132/{block}.json"), "wrong 3-hour file"
+    assert out["now"] == {"temp": 3.4, "humidity": None, "wind": None, "time": slot[-5:]}
+    assert (out["max"], out["min"]) == ((10, 1) if extremes else (None, None))
+
+
+def test_an_old_observation_is_not_the_current_temperature(at):
+    """latest_time.txt can stand still while everything still answers 200."""
+    slot = {"20261223120000": {"temp": [17.1, 0], "minTemp": [3.0, 0], "maxTemp": [18.0, 0]}}
+    at("2026-12-23T12:40")
+    assert asyncio.run(W._observed(_amedas("2026-12-23T12:00:00+09:00", slot), "44132"))["now"]
+    at("2026-12-23T12:41")
+    assert asyncio.run(W._observed(_amedas("2026-12-23T12:00:00+09:00", slot), "44132")) == NOTHING
+
+
+def test_observed_gives_up_quietly(at):
+    t = at("2026-12-23T15:50").isoformat()
+    slot = "20261223155000"
     run = lambda c, code="44132": asyncio.run(W._observed(c, code))
-    assert run(_amedas(t.isoformat(), fail=True)) == none, "an outage must not fail the forecast"
-    assert run(_amedas(t.isoformat(), {})) == none, "slot missing"
-    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"temp": [17.1, 0]}})) == none, "no extremes"
-    assert run(_amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"minTemp": [None, 5], "maxTemp": [9.0, 0]}})) == (9, None)
-    assert run(_amedas("garbage")) == none
-    assert run(_amedas(t.isoformat()), None) == none, "no station"
-    # the 00:00 slot still holds yesterday's extremes (JMA's day ends at 24:00), and
-    # a stale latest_time from yesterday is no reading for today
-    midnight = _now(0, 0)
-    assert run(_amedas(midnight.isoformat(), {f"{midnight:%Y%m%d}000000": {"minTemp": [3.0, 0]}})) == none
-    y = t - datetime.timedelta(days=1)
-    assert run(_amedas(y.isoformat(), {f"{y:%Y%m%d%H%M}00": {"minTemp": [3.0, 0]}})) == none
+    assert run(_amedas(t, fail=True)) == NOTHING, "an outage must not fail the forecast"
+    assert run(_amedas(t, {})) == NOTHING, "slot missing"
+    assert run(_amedas(t, {slot: None})) == NOTHING
+    for odd in ([], "x", {slot: []}, {slot: {"temp": 5}}, {slot: {"temp": {}}}):
+        assert run(_amedas(t, odd)) == NOTHING, f"{odd!r} cost the forecast"
+    assert run(_amedas("garbage")) == NOTHING
+    assert run(_amedas(t), None) == NOTHING, "no station"
+    # a sensor out of service is a null with a flag, or no key at all: each part on its own
+    assert run(_amedas(t, {slot: {"minTemp": [None, 5], "maxTemp": [9.0, 0]}})) == {**NOTHING, "max": 9}
+    assert run(_amedas(t, {slot: {"temp": [None, 6], "humidity": [50, 0]}})) == NOTHING
+    assert run(_amedas(t, {slot: {"temp": [0.0, 0]}}))["now"]["temp"] == 0.0, "0° is a temperature"
+
+
+def _forecast(cfg, day, temps):
+    """A short-term report for `day` whose temperature series is {time: value}."""
+    return [{"timeSeries": [
+        {"timeDefines": [f"{day}T05:00:00+09:00"],
+         "areas": [{"area": {"code": cfg["class10_code"]}, "weatherCodes": ["100"], "weathers": ["晴れ"]}]},
+        {"timeDefines": [f"{day}T12:00:00+09:00"], "areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["0"]}]},
+        {"timeDefines": list(temps),
+         "areas": [{"area": {"name": cfg["city_name"], "code": "44132"}, "temps": list(temps.values())}]},
+    ]}]
+
+
+def _today_card(monkeypatch, cfg, forecast, latest, slot):
+    """fetch_weather()'s today card, with `slot` as the station's reading at `latest`."""
+    t = datetime.datetime.fromisoformat(latest)
+
+    def handler(req):
+        if "/forecast/" in req.url.path:
+            return httpx.Response(200, json=forecast)
+        if req.url.path.endswith("latest_time.txt"):
+            return httpx.Response(200, text=f"{latest}:00+09:00")
+        return httpx.Response(200, json={f"{t:%Y%m%d%H%M}00": {k: [v, 0] for k, v in slot.items()}})
+    serve(monkeypatch, handler)
+    return asyncio.run(W.fetch_weather(cfg))["today"]
 
 
 @pytest.mark.parametrize("forecast,obs_max,obs_min,expect", [
@@ -215,45 +295,91 @@ def test_observed_gives_up_quietly():
     ("20", 20.7, 5.2, (21, 5)),      # the day already beat its forecast
     ("11", 14.2, 9.0, (14, 9)),      # cold front: midnight was warmest — never "11° / 14°"
 ])
-def test_todays_high_is_at_least_what_was_measured(monkeypatch, cfg, forecast, obs_max, obs_min, expect):
-    import asyncio
-    monkeypatch.setattr(W, "_today_temp_memo", {})
-    t = datetime.datetime.now(W.JST).replace(second=0, microsecond=0)
-    t = t.replace(minute=t.minute // 10 * 10)
-    if (t.hour, t.minute) == (0, 0):
-        t = t.replace(minute=10)
-    day = t.date().isoformat()
-    forecast_json = [{"timeSeries": [
-        {"timeDefines": [f"{day}T05:00:00+09:00"],
-         "areas": [{"area": {"code": cfg["class10_code"]}, "weatherCodes": ["100"], "weathers": ["晴れ"]}]},
-        {"timeDefines": [f"{day}T12:00:00+09:00"], "areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["0"]}]},
-        {"timeDefines": [f"{day}T09:00:00+09:00", f"{day}T00:00:00+09:00"],
-         "areas": [{"area": {"name": cfg["city_name"], "code": "44132"}, "temps": [forecast, forecast]}]},
-    ]}]
-    amedas = _amedas(t.isoformat(), {f"{t:%Y%m%d%H%M}00": {"maxTemp": [obs_max, 0], "minTemp": [obs_min, 0]}})
-
-    class Resp:
-        status_code = 200
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return forecast_json
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, url, **kw):
-            return Resp() if "/forecast/" in url else await amedas.get(url)
-
-    monkeypatch.setattr(W.httpx, "AsyncClient", lambda *a, **kw: Client())
-    today = asyncio.run(W.fetch_weather(cfg))["today"]
+def test_todays_high_is_at_least_what_was_measured(monkeypatch, at, cfg, forecast, obs_max, obs_min, expect):
+    at("2026-12-23T15:55")
+    data = _forecast(cfg, "2026-12-23", {"2026-12-23T09:00:00+09:00": forecast, "2026-12-23T00:00:00+09:00": forecast})
+    today = _today_card(monkeypatch, cfg, data, "2026-12-23T15:50", {"maxTemp": obs_max, "minTemp": obs_min})
     assert (today["tempMax"], today["tempMin"]) == expect
+
+
+def test_before_dawn_the_low_is_the_forecast_one(monkeypatch, at, cfg):
+    """At 00:30 the lowest temperature so far is the evening's 5°; the morning is
+    heading for 1°, and yesterday's 17:00 issue says so."""
+    at("2026-12-23T00:30")
+    data = _forecast(cfg, "2026-12-23", {"2026-12-23T00:00:00+09:00": "1", "2026-12-23T09:00:00+09:00": "12"})
+    today = _today_card(monkeypatch, cfg, data, "2026-12-23T00:20", {"temp": 5.3, "maxTemp": 6.1, "minTemp": 5.2})
+    assert (today["tempMax"], today["tempMin"]) == (12, 1)
+    assert today["now"]["temp"] == 5.3
+    assert "forecastMin" not in today, "an internal value reached the tablets"
+
+
+def test_the_forecast_low_counts_until_nine(at, cfg):
+    import config
+    low = lambda time, forecast, observed, c=cfg: (at(f"2026-12-23T{time}"), W._todays_low(c, forecast, observed))[1]
+    assert low("00:03", 1, None) == 1, "no reading of the new day yet"
+    assert low("00:30", 1, 5) == 1
+    assert low("05:10", None, 3) == 1, "the 05:00 issue drops today's low; the memo keeps it"
+    assert low("06:00", None, 0) == 0, "colder than forecast"
+    W._today_memo(cfg)["tempMin"] = 0                    # what _apply_today_temp_memo keeps
+    assert low("06:10", None, None) == 0, "a missed observation undid what was measured"
+    W._today_memo(cfg)["tempMin"] = None
+    assert low("08:59", None, 3) == 1
+    assert low("09:00", None, 3) == 3, "the night is over: what was measured stands"
+    assert low("23:55", None, 3) == 3
+    assert low("03:00", None, 7, config.CITIES[1]) == 7, "another city's forecast low leaked"
+    at("2026-12-24T00:20")
+    assert W._todays_low(cfg, None, 4) == 4, "yesterday's forecast low leaked"
+    W._today_temp_memo.clear()
+    assert W._todays_low(cfg, None, None) is None
+
+
+# --------------------------------------------------------------------------
+# Tomorrow, 05:00–11:00: the weekly report is yesterday evening's
+# --------------------------------------------------------------------------
+def _new_years_eve(cfg, short_at, week_at, tomorrow=("3", "9")):
+    """Both reports on 2026-12-31: the short-term one says 雪 for 1/1, the weekly 晴."""
+    c10, st = {"code": cfg["class10_code"]}, {"name": cfg["city_name"], "code": "44132"}
+    days = [f"{d}T00:00:00+09:00" for d in ("2026-12-31", "2027-01-01", "2027-01-02")]
+    return [
+        {"reportDatetime": short_at, "timeSeries": [
+            {"timeDefines": ["2026-12-31T05:00:00+09:00", days[1]],
+             "areas": [{"area": c10, "weatherCodes": ["200", "400"], "weathers": ["くもり", "雪"]}]},
+            {"timeDefines": ["2026-12-31T18:00:00+09:00", days[1], "2027-01-01T06:00:00+09:00"],
+             "areas": [{"area": c10, "pops": ["10", "60", "80"]}]},
+            {"timeDefines": [days[1], "2027-01-01T09:00:00+09:00"], "areas": [{"area": st, "temps": list(tomorrow)}]}]},
+        {"reportDatetime": week_at, "timeSeries": [
+            {"timeDefines": days, "areas": [{"area": c10, "weatherCodes": ["200", "100", "101"], "pops": ["", "20", "30"]}]},
+            {"timeDefines": days, "areas": [{"area": st, "tempsMin": ["", "5", "2"], "tempsMax": ["", "14", "11"]}]}]},
+    ]
+
+
+def test_a_newer_short_term_report_overrides_tomorrow(cfg):
+    data = _new_years_eve(cfg, "2026-12-31T05:00:00+09:00", "2026-12-30T17:00:00+09:00")
+    tomorrow, after = W._parse(data, cfg, today="2026-12-31")["weekly"]
+    assert (tomorrow["md"], tomorrow["weekday"], tomorrow["code"]) == ("1/1", "金", "400")
+    assert (tomorrow["icon"], tomorrow["text"]) == W._icon("400"), "code, picture and label from one report"
+    assert (tomorrow["tempMin"], tomorrow["tempMax"], tomorrow["pop"]) == (3, 9, 80)
+    assert (after["code"], after["tempMin"], after["tempMax"], after["pop"]) == ("101", 2, 11, 30)
+
+
+@pytest.mark.parametrize("short_at", ["2026-12-31T11:00:00+09:00", "2026-12-30T17:00:00+09:00"])
+def test_a_weekly_report_as_new_or_newer_stands(cfg, short_at):
+    data = _new_years_eve(cfg, short_at, "2026-12-31T11:00:00+09:00")
+    tomorrow = W._parse(data, cfg, today="2026-12-31")["weekly"][0]
+    assert (tomorrow["code"], tomorrow["tempMin"], tomorrow["tempMax"], tomorrow["pop"]) == ("100", 5, 14, 20)
+
+
+def test_a_missing_weekly_report_is_not_a_crash(cfg):
+    data = _new_years_eve(cfg, "2026-12-31T05:00:00+09:00", "2026-12-30T17:00:00+09:00")
+    data[1] = None
+    assert W._parse(data, cfg, "2026-12-31")["weekly"] == []
+
+
+def test_the_override_never_invents_a_low(cfg):
+    """One temperature is one of the day's two values, not both."""
+    data = _new_years_eve(cfg, "2026-12-31T05:00:00+09:00", "2026-12-30T17:00:00+09:00", tomorrow=("", "9"))
+    tomorrow = W._parse(data, cfg, today="2026-12-31")["weekly"][0]
+    assert (tomorrow["code"], tomorrow["tempMin"], tomorrow["tempMax"]) == ("400", 5, 14)
 
 
 # --------------------------------------------------------------------------
@@ -312,23 +438,71 @@ def test_today_pop_is_none_when_there_is_nothing(cfg):
     assert W._today_pop([], cfg, "2026-08-05") is None
 
 
+@pytest.mark.parametrize("now,expect", [
+    ("2026-12-31T05:10", [(6, 12, 10), (12, 18, 20), (18, 24, 30), (0, 6, 40)]),
+    ("2026-12-31T11:59", [(6, 12, 10), (12, 18, 20), (18, 24, 30), (0, 6, 40)]),
+    ("2026-12-31T12:00", [(12, 18, 20), (18, 24, 30), (0, 6, 40), (6, 12, 50)]),
+    ("2026-12-31T23:55", [(18, 24, 30), (0, 6, 40), (6, 12, 50)]),          # on into the new year
+    ("2027-01-01T00:03", [(0, 6, 40), (6, 12, 50)]),
+    ("2027-01-01T12:00", []),
+])
+def test_next_pops_start_with_the_block_we_are_in(at, cfg, now, expect):
+    starts = ["2026-12-31T06", "2026-12-31T12", "2026-12-31T18", "2027-01-01T00", "2027-01-01T06"]
+    ts = [{}, {"timeDefines": [f"{s}:00:00+09:00" for s in starts],
+               "areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["10", "20", "30", "40", "50"]}]}]
+    at(now)
+    assert [(b["from"], b["to"], b["pop"]) for b in W._next_pops(ts, cfg)] == expect
+
+
+def test_next_pops_leave_out_blanks(cfg):
+    now = datetime.datetime(2026, 12, 23, 13, tzinfo=W.JST)
+    ts = [{}, {"timeDefines": ["2026-12-23T12:00:00+09:00", None, "2026-12-23T18:00:00+09:00", "x",
+                               "2026-12-24T00:00:00"],                    # no offset: not comparable
+               "areas": [{"area": {"code": cfg["class10_code"]}, "pops": ["", "20", "0", "10", "30"]}]}]
+    assert W._next_pops(ts, cfg, now) == [{"from": 18, "to": 24, "pop": 0}]
+    for empty in ([], [{}], [{}, {}], [{}, {"timeDefines": None, "areas": []}]):
+        assert W._next_pops(empty, cfg, now) == []
+
+
 # --------------------------------------------------------------------------
 # Icons
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("code,emoji", [("100", "☀️"), ("200", "☁️"), ("300", "🌧️"), ("400", "❄️")])
-def test_known_weather_codes(code, emoji):
-    assert W._icon(code)[0] == emoji
+# what frontend/icons.js has a drawing for; anything else renders as no picture at all
+KINDS = {"sun", "moon", "cloud", "rain", "heavy", "storm", "snow", "blizzard", "sleet", "thunder", "fog"}
+ONE = f"({'|'.join(KINDS)})"
+SPEC = re.compile(rf"{ONE}([+>]{ONE})?")
+# met.no's symbol list: https://api.met.no/weatherapi/weathericon/2.0/documentation
+MET_SYMBOLS = ["clearsky", "fair", "partlycloudy", "cloudy", "fog"] + [
+    f"{how}{what}{when}{thunder}" for how in ("light", "", "heavy") for what in ("rain", "sleet", "snow")
+    for when in ("", "showers") for thunder in ("", "andthunder")]
+
+
+def test_every_icon_is_one_the_tablets_can_draw():
+    """A kind icons.js does not know draws nothing, silently: a hole in the card on the
+    one day of the year that code comes up."""
+    specs = {code: icon for code, (icon, _) in {**W.WEATHER_CODES, **W.FALLBACK}.items()}
+    specs.update({(s, night, mm): W._met_icon(s, night, mm)[0]
+                  for s in MET_SYMBOLS for night in (False, True) for mm in (0, 1, 5)})
+    assert {k: v for k, v in specs.items() if not SPEC.fullmatch(v)} == {}
+    js = (pathlib.Path(W.__file__).parents[1] / "frontend" / "icons.js").read_text()
+    assert [k for k in KINDS if not re.search(rf"\b{k}\b", js)] == [], "icons.js no longer draws these"
+
+
+@pytest.mark.parametrize("code,spec", [("100", "sun"), ("101", "sun+cloud"), ("200", "cloud"), ("300", "rain"),
+                                       ("400", "snow"), ("114", "sun>rain"), ("407", "blizzard")])
+def test_known_weather_codes(code, spec):
+    assert W._icon(code)[0] == spec
 
 
 @pytest.mark.parametrize("code", ["199", "299", "399", "499"])
 def test_unknown_codes_fall_back_by_first_digit(code):
-    assert W._icon(code)[0] != "❓"
+    assert W._icon(code) == W.FALLBACK[code[0]]
 
 
 @pytest.mark.parametrize("code", [None, "", "999", "abc", "0"])
 def test_unmappable_codes_render_as_unknown(code):
     """"999" still starts with 9, which has no family — unknown rather than a guess."""
-    assert W._icon(code) == ("❓", "—")
+    assert W._icon(code) == ("", "—")
 
 
 def test_a_numeric_code_is_coerced_before_the_family_lookup():
@@ -338,108 +512,131 @@ def test_a_numeric_code_is_coerced_before_the_family_lookup():
 # --------------------------------------------------------------------------
 # Hourly strip (met.no)
 # --------------------------------------------------------------------------
-def test_hourly_respects_count_and_step(monkeypatch, cfg):
-    import asyncio
-    payload = load_json("metno_tokyo.json")
+def _met(start, hours):
+    """A met.no document: hourly entries from `start` (JST) of (symbol, mm)."""
+    t0 = datetime.datetime.fromisoformat(start).replace(tzinfo=W.JST).astimezone(datetime.timezone.utc)
+    return {"properties": {"timeseries": [
+        {"time": f"{t0 + datetime.timedelta(hours=i):%Y-%m-%dT%H:%M:%SZ}",
+         "data": {"instant": {"details": {"air_temperature": float(i)}},
+                  "next_1_hours": {"summary": {"symbol_code": sym}, "details": {"precipitation_amount": mm}}}}
+        for i, (sym, mm) in enumerate(hours)]}}
 
-    class Resp:
-        status_code = 200
-        headers = {}
 
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return payload
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, *a, **kw):
-            return Resp()
-
-    monkeypatch.setattr(W.httpx, "AsyncClient", lambda *a, **kw: Client())
-    out = asyncio.run(W.fetch_hourly(cfg, count=12, step=2))
-    assert len(out) <= 12
-    hours = [h["hour"] for h in out]
-    assert len(hours) == len(set(hours)) or len(hours) > 12   # no duplicate hour in one day
+def test_hourly_respects_count_and_step(cfg):
+    now = datetime.datetime(2026, 8, 5, 20, 40, tzinfo=W.JST)             # when the fixture was captured
+    out = W.hourly_points(load_json("metno_tokyo.json"), cfg, 12, 2, now)
+    assert [h["hour"] for h in out] == [20, 22, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+    assert [h["night"] for h in out] == [True] * 5 + [False] * 7
     for h in out:
-        assert 0 <= h["hour"] <= 23
-        assert h["temp"] is None or isinstance(h["temp"], int)
-        assert isinstance(h["precip"], (int, float))
+        assert set(h) == {"hour", "temp", "icon", "text", "night", "precip"}
+        assert isinstance(h["temp"], int) and h["icon"] and h["precip"] >= 0
+        assert not (h["night"] and "sun" in h["icon"]), "a sun at night"
 
 
-@pytest.mark.parametrize("sym,hour,expect", [
-    ("clearsky_day", 12, "☀️"), ("clearsky_night", 2, "🌙"),
-    ("lightrainshowers_day", 12, "🌦️"), ("heavyrain", 12, "🌧️"),
-    ("snow", 12, "❄️"), ("fog", 12, "🌫️"), ("", 12, "❓"),
+def test_rain_in_the_odd_hour_is_not_lost(cfg):
+    """The strip shows every second hour: a shower at 13:00 fell between 12 and 14."""
+    now = datetime.datetime(2026, 12, 23, 12, 0, tzinfo=W.JST)
+    doc = _met("2026-12-23T12:00", [("cloudy", 0.0), ("heavyrain", 5.2), ("lightrain", 0.4), ("rain", 1.3),
+                                    ("clearsky_day", 0.0), ("partlycloudy_day", 0.0)])
+    twelve, fourteen, sixteen = W.hourly_points(doc, cfg, 3, 2, now)
+    assert (twelve["hour"], twelve["temp"], twelve["precip"], twelve["icon"]) == (12, 0, 5.2, "heavy")
+    assert (fourteen["precip"], fourteen["icon"]) == (1.7, "rain"), "summed; the wettest hour is the picture"
+    assert sixteen["icon"] == "sun+cloud", "both dry: the cloudier hour"
+    assert [h["precip"] for h in W.hourly_points(doc, cfg, 3, 1, now)] == [0, 5.2, 0.4]
+
+
+def test_an_hour_without_a_symbol_does_not_blank_its_neighbour(cfg):
+    now = datetime.datetime(2026, 12, 23, 12, 0, tzinfo=W.JST)
+    doc = _met("2026-12-23T12:00", [("", 0.0), ("clearsky_day", 0.0)])
+    assert W.hourly_points(doc, cfg, 1, 2, now)[0]["icon"] == "sun"
+
+
+def test_the_strip_starts_at_the_current_hour_when_it_is_asked_for(cfg, at):
+    """The document is cached for half an hour and through any met.no outage; picked at
+    fetch time, 「今」 was an hour behind — or many."""
+    doc = _met("2026-12-31T21:00", [("cloudy", 0.0)] * 8)
+    for now, hours in [("2026-12-31T21:59", [21, 23, 1, 3]), ("2026-12-31T23:55", [23, 1, 3]),
+                       ("2027-01-01T00:03", [0, 2, 4]), ("2027-01-01T04:59", [4]), ("2027-01-01T05:00", [])]:
+        at(now)
+        assert [h["hour"] for h in W.hourly_points(doc, cfg, 12, 2)] == hours, now
+
+
+def test_past_the_hourly_range_the_six_hour_outlook_gives_the_icon(cfg):
+    doc = _met("2026-12-23T12:00", [("", 0)])
+    d = doc["properties"]["timeseries"][0]["data"]
+    del d["next_1_hours"]
+    d["next_6_hours"] = {"summary": {"symbol_code": "snow"}, "details": {"precipitation_amount": 3.0}}
+    now = datetime.datetime(2026, 12, 23, 12, tzinfo=W.JST)
+    assert W.hourly_points(doc, cfg, 1, 2, now)[0]["icon"] == "snow"
+    del d["next_6_hours"], d["instant"]["details"]["air_temperature"]     # the document's very last entry
+    last = W.hourly_points(doc, cfg, 1, 2, now)[0]
+    assert (last["icon"], last["text"], last["temp"], last["precip"]) == ("", "—", None, 0)
+
+
+@pytest.mark.parametrize("data", [None, {}, {"properties": {"timeseries": []}}])
+def test_no_forecast_is_an_empty_strip(cfg, data):
+    assert W.hourly_points(data, cfg) == []
+
+
+@pytest.mark.parametrize("sym,night,mm,expect", [
+    ("clearsky_day", False, 0, "sun"), ("clearsky_night", True, 0, "moon"),
+    ("partlycloudy_night", True, 0, "moon+cloud"), ("lightrainshowers_day", False, 0.3, "sun+rain"),
+    ("heavyrain", False, 1.2, "rain"), ("heavyrain", True, 8, "heavy"),     # met.no says "heavy" from ~1 mm/h
+    ("lightrain", False, 0.2, "cloud+rain"), ("rainandthunder", False, 9, "thunder"),
+    ("snow", False, 9, "snow"), ("heavysleetshowers_day", False, 2, "sleet"), ("fog", True, 0, "fog"),
+    ("", False, 0, ""), ("somethingnew", True, 0, ""),
 ])
-def test_met_icons(sym, hour, expect):
-    assert W._met_icon(sym, hour)[0] == expect
+def test_met_icons(sym, night, mm, expect):
+    assert W._met_icon(sym, night, mm)[0] == expect
+
+
+@pytest.mark.parametrize("lat,lon,day,rise,sset", [
+    (35.69, 139.69, "2026-12-23", "06:47", "16:31"),       # almanac times, good to a minute or two
+    (35.69, 139.69, "2026-06-21", "04:25", "19:00"),
+    (26.21, 127.68, "2026-12-23", "07:13", "17:43"),       # 那覇: well behind Tokyo, both ends
+    (26.21, 127.68, "2026-06-21", "05:38", "19:25"),
+])
+def test_night_follows_the_sun(lat, lon, day, rise, sset):
+    tolerance = datetime.timedelta(minutes=10)
+    for clock, before, after in ((rise, True, False), (sset, False, True)):
+        t = datetime.datetime.fromisoformat(f"{day}T{clock}").replace(tzinfo=W.JST)
+        assert W._is_night(lat, lon, t - tolerance) is before, f"{clock} − 10 min"
+        assert W._is_night(lat, lon, t + tolerance) is after, f"{clock} + 10 min"
+    for hour in (0, 3, 22):
+        assert W._is_night(lat, lon, datetime.datetime.fromisoformat(f"{day}T{hour:02d}:00").replace(tzinfo=W.JST))
 
 
 def test_hourly_polls_met_no_conditionally(monkeypatch, cfg):
-    """met.no's terms ask for If-Modified-Since; a 304 must re-slice the cached
+    """met.no's terms ask for If-Modified-Since; a 304 must hand back the cached
     forecast, never blank the strip or re-download it."""
-    import asyncio
-    payload = load_json("metno_tokyo.json")
-    calls = []
+    payload, calls = load_json("metno_tokyo.json"), []
 
-    class Resp:
-        def __init__(self, code):
-            self.status_code = code
-            self.headers = {"last-modified": "Thu, 17 Sep 2026 00:00:00 GMT"} if code == 200 else {}
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return payload
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, url, headers=None, **kw):
-            calls.append(dict(headers or {}))
-            return Resp(304 if headers and headers.get("If-Modified-Since") else 200)
-
-    monkeypatch.setattr(W.httpx, "AsyncClient", lambda *a, **kw: Client())
-    first = asyncio.run(W.fetch_hourly(cfg, count=12, step=2))
-    second = asyncio.run(W.fetch_hourly(cfg, count=12, step=2))
-    assert calls[0] == {} and calls[1]["If-Modified-Since"].startswith("Thu")
-    assert second == first, "the 304 path produced a different strip"
+    def handler(req):
+        calls.append(req.headers.get("if-modified-since"))
+        if calls[-1]:
+            return httpx.Response(304)
+        return httpx.Response(200, json=payload, headers={"last-modified": "Thu, 17 Sep 2026 00:00:00 GMT"})
+    serve(monkeypatch, handler)
+    assert asyncio.run(W.fetch_hourly(cfg)) == payload
+    assert asyncio.run(W.fetch_hourly(cfg)) == payload, "the 304 path produced a different forecast"
+    assert calls == [None, "Thu, 17 Sep 2026 00:00:00 GMT"]
 
 
 def test_hourly_304_without_a_cached_body_is_an_error_not_a_crash(monkeypatch, cfg):
-    import asyncio
-
-    class Resp:
-        status_code = 304
-        headers = {}
-
-        def raise_for_status(self):
-            pass
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, *a, **kw):
-            return Resp()
-
-    monkeypatch.setattr(W.httpx, "AsyncClient", lambda *a, **kw: Client())
+    serve(monkeypatch, lambda req: httpx.Response(304))
     W._met_cache[cfg["id"]] = {"cond": {"etag": "stale"}, "data": None}
     with pytest.raises(ValueError):
         asyncio.run(W.fetch_hourly(cfg))
     assert W._met_cache[cfg["id"]]["cond"] == {}, "stale validators were kept"
+
+
+@pytest.mark.parametrize("body", ["<html>", "null", "[]", "{}", '{"properties": {"timeseries": [{"time": "x"}]}}',
+                                  '{"properties": {"timeseries": null}}'])
+def test_an_unreadable_forecast_is_asked_for_again_in_full(monkeypatch, cfg, body):
+    """An error page answered 200 with an ETag: a 304 to that ETag would otherwise stand
+    in for a forecast we never had. Valid JSON of another shape is no better: stored, it
+    replaced the last good strip and failed every /api/weather/hourly after it."""
+    serve(monkeypatch, lambda req: httpx.Response(200, text=body, headers={"etag": '"bad"'}))
+    with pytest.raises(ValueError):
+        asyncio.run(W.fetch_hourly(cfg))
+    assert W._met_cache[cfg["id"]] == {"cond": {}, "data": None}

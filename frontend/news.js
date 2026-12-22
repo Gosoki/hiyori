@@ -1,18 +1,25 @@
 "use strict";
 
-// 主要ニュース + AI・テック columns, and the fitting logic that hides a headline
-// which would otherwise be clipped mid-line.
+// 主要ニュース + AI・テック columns, the fitting logic that hides a headline which
+// would otherwise be clipped mid-line, the severe-alert banner, and the detail sheet
+// a tapped headline opens.
 
 // ---- news ------------------------------------------------------------------
 let lastNewsText = "";   // raw response of the last render — skip DOM churn when unchanged
-async function loadNews() {
+const NEWS_PENDING_MS = 4000, NEWS_PENDING_TRIES = 5;
+let newsPendingTimer = null;
+async function loadNews(tries = NEWS_PENDING_TRIES) {
   const want = aiSrc;   // discard the response if the user switched source mid-flight
   try {
     const txt = await (await fetch("/api/news?ai=" + encodeURIComponent(aiSrc || ""))).text();
-    if (want !== aiSrc) return;
-    if (!txt || txt === lastNewsText) return;   // headlines unchanged → no re-render
+    if (want !== aiSrc || !txt) return;
     const data = JSON.parse(txt);
     if (!data) return;
+    // The backend is still asking a source nobody used before; its answer is seconds
+    // away, not a whole poll interval.
+    clearTimeout(newsPendingTimer);
+    if (data.aiPending && tries > 0) newsPendingTimer = setTimeout(() => loadNews(tries - 1), NEWS_PENDING_MS);
+    if (txt === lastNewsText) return;           // headlines unchanged → no re-render
     lastNews = data;
     renderNews(data);
     lastNewsText = txt;   // only after a clean render, or a render that threw would
@@ -50,6 +57,7 @@ function resetAiColumn(contentLang) {
   li.textContent = t("noData");
   ul.appendChild(li);
   lastNewsText = "";
+  if (lastNews) lastNews = { ...lastNews, ai: [] };   // or a language switch would paint the old source back
 }
 
 // ---- severe-alert banner ---------------------------------------------------
@@ -58,6 +66,8 @@ function resetAiColumn(contentLang) {
 // also spread across the top of the dashboard. It clears by age — a warning stands
 // for hours, not days — or when the backend stops pinning it. No ✕ on purpose: a
 // dismissable multi-hour warning would just be re-dismissed by whoever walks past.
+// A 危険警報 / 特別警報 for this tablet's own city (気象庁, by municipality) comes first:
+// NERV's post names a prefecture at best, and it is the one that says "here".
 const BANNER_MAX_AGE_MS = 3 * 60 * 60 * 1000;
 let lastBannerItems = [];
 function renderAlertBanner(items) {
@@ -67,11 +77,19 @@ function renderAlertBanner(items) {
   const now = Date.now();
   const live = lastBannerItems.filter((it) =>
     it && it.banner && it.title && (!it.ts || now - Number(it.ts) * 1000 < BANNER_MAX_AGE_MS));
-  const top = live[0] || null;
-  el.textContent = top ? "⚠️ " + top.title : "";
-  el.classList.toggle("hidden", !top);
+  const here = lastWarnings.filter((w) => w.level >= 4).map(warningName);
+  const lines = [];
+  if (here.length) lines.push(`${document.getElementById("city").textContent} ${here.join("・")}`);
+  if (live[0]) lines.push(live[0].title);
+  const key = lines.join("\n");
+  if (el.dataset.key !== key) {                  // called every minute: do not restart the pulse for nothing
+    el.dataset.key = key;
+    el.innerHTML = lines.length
+      ? uiIcon("warn") + `<div>${lines.map((s) => `<div class="b-line">${escapeHtml(s)}</div>`).join("")}</div>` : "";
+  }
+  el.classList.toggle("hidden", !lines.length);
   const dash = document.getElementById("dashboard");
-  if (dash) dash.classList.toggle("has-alert", !!top);
+  if (dash) dash.classList.toggle("has-alert", !!lines.length);
 }
 
 function fillNewsList(id, items, contentLang) {
@@ -80,17 +98,69 @@ function fillNewsList(id, items, contentLang) {
   ul.innerHTML = "";
   items.forEach((it) => {
     const li = document.createElement("li");
-    if (it.alert) { li.className = "n-alert"; li.lang = "ja"; }   // NERV alerts are Japanese
-    const dot = document.createElement("span"); dot.className = "n-dot"; dot.textContent = it.alert ? "⚠️" : "";   // normal = CSS-drawn circle (font-independent size)
-    const title = document.createElement("span"); title.className = "n-title"; title.textContent = it.title;
-    li.appendChild(dot); li.appendChild(title);
-    if (it.source) {
-      const src = document.createElement("span"); src.className = "n-src"; src.textContent = it.source;
-      li.appendChild(src);
+    if (it.alert) { li.className = "n-alert"; li.lang = "ja"; li.innerHTML = uiIcon("warn"); }   // NERV alerts are Japanese
+    const add = (cls, text) => {
+      const s = document.createElement("span");
+      s.className = cls;
+      s.textContent = text;
+      li.appendChild(s);
+      return s;
+    };
+    add("n-title", it.title);
+    if (it.source) add("n-src", it.source);
+    if (Number(it.ts)) {
+      const ago = add("n-ago", "");
+      ago.dataset.ts = it.ts;
+      ago.lang = lang || "ja";                   // the interface's words, not the column's
     }
+    li.onclick = () => openNewsSheet(it, li.lang || contentLang);
     ul.appendChild(li);
   });
+  updateNewsAges(ul);
   clampListToFit(ul);
+}
+
+const NEWS_FRESH_MS = 60 * 60 * 1000;            // younger than this: the age is highlighted
+function updateNewsAges(root = document) {
+  const now = Date.now();
+  root.querySelectorAll(".n-ago").forEach((el) => {
+    const text = agoText(el.dataset.ts, now);
+    if (el.textContent === text) return;
+    el.textContent = text;
+    el.classList.toggle("fresh", now - Number(el.dataset.ts) * 1000 < NEWS_FRESH_MS);
+  });
+}
+
+// ---- detail sheet ----------------------------------------------------------
+// One headline in full — the columns cut long ones — with a QR code to read the
+// article on a phone: a wall tablet in kiosk mode is no place to open a news site.
+// Below the earthquake overlay; a tap anywhere closes it, and so does a minute.
+const SHEET_IDLE_MS = 60 * 1000;
+let sheetTimer = null;
+function openSheet({ title, titleLang = "", body = null, meta = "", qr = "" }) {
+  const head = document.getElementById("sheet-title");
+  head.textContent = title;
+  head.lang = titleLang;
+  document.getElementById("sheet-body").replaceChildren(...(body ? [body] : []));
+  document.getElementById("sheet-meta").textContent = meta;
+  const box = document.getElementById("sheet-qr-box"), img = document.getElementById("sheet-qr");
+  box.classList.toggle("hidden", !qr);
+  img.onerror = () => box.classList.add("hidden");           // the headline has left the board meanwhile
+  if (qr) img.src = "/api/news/qr.svg?u=" + encodeURIComponent(qr); else img.removeAttribute("src");
+  document.getElementById("sheet-overlay").classList.remove("hidden");
+  clearTimeout(sheetTimer);
+  sheetTimer = setTimeout(closeSheet, SHEET_IDLE_MS);
+}
+function closeSheet() {
+  clearTimeout(sheetTimer);
+  document.getElementById("sheet-overlay").classList.add("hidden");
+}
+function openNewsSheet(it, contentLang) {
+  const at = Number(it.ts) ? new Intl.DateTimeFormat(locale, {
+    timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date(it.ts * 1000)) : "";
+  openSheet({ title: it.title, titleLang: contentLang, qr: it.link || "",
+              meta: [it.source, at, agoText(it.ts)].filter(Boolean).join(" ・ ") });
 }
 
 // Hide any trailing headline that can't fully fit (drop the partially-clipped last line).

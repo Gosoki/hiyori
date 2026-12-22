@@ -87,7 +87,10 @@ if [ "$NO_PULL" = 0 ] && [ -d "$APP/.git" ] && command -v git >/dev/null 2>&1; t
 fi
 
 # ---- 1.5 端口（只问一次，回车用默认；前端由后端同端口托管，无需第二个端口）----
-# 非交互运行（管道/CI）不问，直接用默认；也可 PORT=xxxx bash deploy.sh 预设跳过询问。
+# 非交互运行（管道/CI）不问，直接用默认；也可 PORT=xxxx bash install.sh 预设跳过询问。
+# 升级时默认沿用现有服务的端口，免得自定义端口被悄悄改回 12345。
+OLD_PORT="$(sed -n 's/^ExecStart=.*--port \([0-9][0-9]*\).*/\1/p' "/etc/systemd/system/${SVC}.service" 2>/dev/null | head -1 || true)"
+PORT_DEFAULT="${OLD_PORT:-$PORT_DEFAULT}"
 if [ -z "${PORT:-}" ] && [ -t 0 ]; then
   read -r -p "服务端口（前端+API 同一端口）[${PORT_DEFAULT}]: " PORT
 fi
@@ -124,7 +127,7 @@ PY="$BACKEND/.venv/bin/python"
 UVICORN="$BACKEND/.venv/bin/uvicorn"
 [ -x "$PY" ]      || { echo "❌ 虚拟环境没建出来：$PY"; exit 1; }
 [ -x "$UVICORN" ] || { echo "❌ uvicorn 没装上：$UVICORN"; exit 1; }
-"$PY" -c "import fastapi, uvicorn, httpx, feedparser, websockets" || { echo "❌ 依赖没装全"; exit 1; }
+"$PY" -c "import fastapi, uvicorn, httpx, feedparser, websockets, PIL, segno" || { echo "❌ 依赖没装全"; exit 1; }
 echo "✔ 依赖 OK（$("$PY" -V)）"
 
 # ---- 4. systemd（路径用上面检测到的，杜绝写错）----
@@ -183,8 +186,8 @@ if systemctl is-active --quiet "$SVC" && health_ok; then
   echo "✅ 部署完成 → http://${IP:-<机器IP>}:${PORT}"
   echo "   平板全屏打开上面地址即可（kiosk 快捷方式见 README §2）。"
   echo "   API 文档: http://${IP:-<机器IP>}:${PORT}/docs"
-  echo "   想预览地震全屏：把 backend/config.py 的 ENABLE_DEMO 临时改为 True 并重启，"
-  echo "   访问 /api/demo/quake 看完后改回 False（该接口无鉴权，开着谁都能触发假警报）。"
+  echo "   想预览地震全屏：在 backend/config_local.py 里写一行 ENABLE_DEMO = True 并重启，"
+  echo "   访问 /api/demo/quake 看完后删掉这一行（该接口无鉴权，开着谁都能触发假警报）。"
   echo
   echo "   日志: journalctl -u ${SVC} -f     重启: systemctl restart ${SVC}"
   echo "   升级: bash install.sh（会自动 git pull）     卸载: bash install.sh --uninstall"

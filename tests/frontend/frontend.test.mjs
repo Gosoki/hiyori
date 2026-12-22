@@ -33,22 +33,26 @@ const API = {
   "/api/ai-sources": [{ id: "cn", name: "中文", lang: "zh" }, { id: "jp", name: "日本語", lang: "ja" }],
   "/api/weather": {
     city: "東京", updated: "2026-08-05T18:00+09:00",
-    today: { code: "200", icon: "☁️", text: "くもり", pop: 20, tempMax: 34, tempMin: 26 },
+    today: { code: "200", icon: "cloud", text: "くもり", pop: 20, tempMax: 34, tempMin: 26,
+             now: { temp: 29.6, humidity: 71, wind: 2.1, time: "18:00" },
+             pops: [{ from: 18, to: 24, pop: 20 }, { from: 0, to: 6, pop: 60 }] },
     weekly: [
-      { date: "2026-08-06", md: "8/6", weekday: "木", icon: "⛅", text: "曇後晴", pop: 40, tempMax: 32, tempMin: 24 },
-      { date: "2026-08-07", md: "8/7", weekday: "金", icon: "☀️", text: "晴", pop: 10, tempMax: 33, tempMin: 25 },
-      { date: "2026-08-08", md: "8/8", weekday: "土", icon: "☀️", text: "晴", pop: 0, tempMax: 34, tempMin: 26 },
-      { date: "2026-08-09", md: "8/9", weekday: "日", icon: "🌧️", text: "雨", pop: 70, tempMax: 30, tempMin: 25 },
-      { date: "2026-08-10", md: "8/10", weekday: "月", icon: "⛅", text: "曇", pop: 30, tempMax: 31, tempMin: 25 },
-      { date: "2026-08-11", md: "8/11", weekday: "火", icon: "☀️", text: "晴", pop: 10, tempMax: 33, tempMin: 26 },
+      { date: "2026-08-06", md: "8/6", weekday: "木", icon: "cloud>sun", text: "曇後晴", pop: 40, tempMax: 32, tempMin: 24 },
+      { date: "2026-08-07", md: "8/7", weekday: "金", icon: "sun", text: "晴", pop: 10, tempMax: 33, tempMin: 25 },
+      { date: "2026-08-08", md: "8/8", weekday: "土", icon: "sun", text: "晴", pop: 0, tempMax: 34, tempMin: 26 },
+      { date: "2026-08-09", md: "8/9", weekday: "日", icon: "rain", text: "雨", pop: 70, tempMax: 30, tempMin: 25 },
+      { date: "2026-08-10", md: "8/10", weekday: "月", icon: "cloud", text: "曇", pop: 30, tempMax: 31, tempMin: 25 },
+      { date: "2026-08-11", md: "8/11", weekday: "火", icon: "sun", text: "晴", pop: 10, tempMax: 33, tempMin: 26 },
     ],
   },
   "/api/weather/hourly": [
-    { hour: 18, temp: 30, icon: "☀️", text: "快晴", precip: 0 },
-    { hour: 20, temp: 28, icon: "☁️", text: "曇", precip: 0 },
-    { hour: 22, temp: 27, icon: "☁️", text: "曇", precip: 0 },
-    { hour: 0, temp: 26, icon: "☁️", text: "曇", precip: 0.2 },
+    { hour: 18, temp: 30, icon: "sun", text: "快晴", precip: 0, night: false },
+    { hour: 20, temp: 28, icon: "cloud", text: "曇", precip: 0, night: true },
+    { hour: 22, temp: 27, icon: "cloud", text: "曇", precip: 0, night: true },
+    { hour: 0, temp: 26, icon: "cloud", text: "曇", precip: 0.2, night: true },
   ],
+  "/api/weather/warnings": { known: true, items: [] },
+  "/api/weather/rain": [],
   "/api/news": {
     ai: [{ title: "AI headline", link: "a", source: "量子位" }],
     japan: [{ title: "主要ニュース", link: "b", source: "産経" }],
@@ -107,7 +111,7 @@ function boot(t, { api = {}, setup } = {}) {
     el.textContent = fs.readFileSync(path.join(FE, f), "utf8");
     w.document.body.appendChild(el);
   }
-  // the real map parses 600 KB of geojson into SVG — minutes under jsdom
+  // the real map builds 191 areas of SVG — far too slow under jsdom; map.test.mjs covers it
   w.eval('window.QuakeMap = { init: function () {}, paint: function () {} };');
   t.after(() => { try { w.close(); } catch { /* already gone */ } });
   return { w, errs, $: (id) => w.document.getElementById(id), ev: (src) => w.eval(src),
@@ -122,9 +126,12 @@ test("boots and renders every panel", async (t) => {
   await settle();
   assert.deepEqual(errs, [], "script errors during boot");
   assert.equal(txt("city"), "東京");
+  assert.match(txt("today"), /29\.6°/, "the observed temperature");
   assert.match(txt("today"), /34°/);
+  assert.match(txt("today"), /71%/, "humidity");
   assert.equal($("weekly").children.length, 6);
-  assert.equal($("hourly").children.length, 4);
+  assert.equal($("weekly").querySelectorAll(".d-icon svg").length, 6);
+  assert.equal($("hourly").querySelectorAll(".hour-time").length, 4);
   assert.equal($("news-ai").children.length, 1);
   assert.equal($("news-japan").children.length, 1);
   assert.match(txt("fx-body"), /=/);
@@ -185,7 +192,10 @@ test("hostile upstream strings render as text, never as markup", async (t) => {
   ev(`lastAnime=[{time:"29:00",title:${J}}]; renderAnime(lastAnime)`);
   ev(`fillNewsList("news-ai",[{title:${J},source:${J},link:"x"}],"ja")`);
   ev(`renderHourly([{hour:1,temp:1,icon:"x",text:"y",precip:${J}}])`);
-  assert.equal(w.document.querySelectorAll("img:not(#link-ico), iframe:not(#link-frame), [onerror]").length, 0, "markup was injected");
+  ev(`lastWarnings=[{name:${J},level:4},{name:${J},level:${J}}]; renderChips(); openWarnings()`);
+  ev(`renderAlertBanner([{title:${J},banner:true}])`);
+  ev(`openNewsSheet({title:${J},source:${J},link:""}, "ja")`);
+  assert.equal(w.document.querySelectorAll("img:not(#link-ico):not(#sheet-qr), iframe:not(#link-frame), [onerror]").length, 0, "markup was injected");
   assert.ok(w.document.body.textContent.includes("<img src=x"), "payload should survive as literal text");
   assert.ok(!txt("hourly").includes("mm"), "non-numeric precipitation rendered");
 });
@@ -205,7 +215,8 @@ test("a quake takes over the screen and shows its detail", async (t) => {
   assert.ok(!$("quake-overlay").classList.contains("hidden"));
   assert.equal(txt("quake-badge"), "5強");
   assert.equal(txt("q-epicenter"), "東京湾");
-  assert.ok(!$("q-tsunami-row").classList.contains("hidden"));
+  assert.match(txt("q-tsunami"), /心配はありません/);
+  assert.equal(txt("q-origin"), "10:00", "a takeover is about just now: no date");
   assert.ok($("quake-overlay").classList.contains("is-live"), "a system-shown 地震情報 gets the caution-tape frame too");
 });
 
@@ -222,10 +233,28 @@ test("dismissing a quake keeps its follow-up bulletins closed, but not a new qua
   assert.ok(!hidden(), "a genuinely new quake must still take over");
 });
 
+test("two quakes of one minute stay two: the weaker one neither replaces the screen nor the list entry", async (t) => {
+  const { ev, txt } = boot(t);
+  await settle();
+  ev("hideQuake(); dismissed.clear(); minScale=30; recentQuakes=[];");
+  const at = (name, latitude, longitude) => ({ name, latitude, longitude, magnitude: 6, depth: 10 });
+  const noto = quake({ id: "n", maxScale: 55, maxIntensity: "6弱", hypocenter: at("能登半島沖", 37.5, 137.2), regions: [{ name: "石川県", scale: 55, label: "6弱" }] });
+  const tokachi = quake({ id: "t", maxScale: 20, maxIntensity: "2", hypocenter: at("十勝沖", 42.2, 144.0), regions: [{ name: "北海道", scale: 20, label: "2" }] });
+  ev(`handleQuake(${JSON.stringify(noto)})`);
+  ev(`handleQuake(${JSON.stringify(tokachi)})`);
+  assert.equal(txt("q-epicenter"), "能登半島沖");
+  assert.equal(ev("recentQuakes.map((e) => e.id).sort().join()"), "n,t");
+  // a 震度速報 names no epicentre: then it is the prefectures that tell them apart
+  ev(`handleQuake(${JSON.stringify({ ...tokachi, id: "t2", hypocenter: { name: "調査中", latitude: -200, longitude: -200 } })})`);
+  assert.equal(txt("q-epicenter"), "能登半島沖");
+  ev(`handleQuake(${JSON.stringify({ ...noto, id: "n2", maxScale: 60, maxIntensity: "6強" })})`);
+  assert.equal(ev("shownEvent.id"), "n2", "its own next report still updates it in place");
+});
+
 test("the per-device 震度 threshold gates the takeover but not the 🗾 list", async (t) => {
   const { ev, $ } = boot(t);
   await settle();
-  ev("hideQuake(); dismissedBase=null; minScale=45;");
+  ev("hideQuake(); dismissed.clear(); minScale=45;");
   ev(`handleQuake(${JSON.stringify(quake({ id: "3", originTime: "2026/08/05 13:00:00", maxScale: 30, maxIntensity: "3" }))})`);
   assert.ok($("quake-overlay").classList.contains("hidden"), "a sub-threshold quake grabbed the screen");
   assert.equal(ev("recentQuakes[0].id"), "3", "it should still be browsable");
@@ -235,27 +264,33 @@ test("unknown intensity: an EEW fails safe, a 551 does not", async (t) => {
   const { ev, $ } = boot(t);
   await settle();
   const hidden = () => $("quake-overlay").classList.contains("hidden");
-  ev("hideQuake(); dismissedBase=null; minScale=45;");
+  ev("hideQuake(); dismissed.clear(); minScale=45;");
   // every second counts for an EEW — show it even though the intensity is unknown
   ev(`handleQuake(${JSON.stringify(quake({ kind: "eew", id: "4", originTime: "2026/08/05 14:00:00", maxScale: -1, maxIntensity: "" }))})`);
   assert.ok(!hidden());
   assert.ok($("quake-overlay").classList.contains("is-eew"));
   // 震源に関する情報 carries no intensity; it must not bypass the threshold
-  ev("hideQuake(); dismissedBase=null;");
+  ev("hideQuake(); dismissed.clear();");
   ev(`handleQuake(${JSON.stringify(quake({ id: "5", originTime: "2026/08/05 15:00:00", maxScale: -1, maxIntensity: "" }))})`);
   assert.ok(hidden(), "a 551 with no intensity bypassed the threshold");
 });
 
-test("a cancellation closes only the event it refers to", async (t) => {
-  const { ev, $ } = boot(t);
+test("a cancellation says so, then closes, and only for the event it refers to", async (t) => {
+  const { ev, $, txt } = boot(t);
   await settle();
   const hidden = () => $("quake-overlay").classList.contains("hidden");
-  ev("hideQuake(); dismissedBase=null; minScale=30;");
+  ev("hideQuake(); dismissed.clear(); minScale=30;");
   ev(`handleQuake(${JSON.stringify(quake({ id: "6", originTime: "2026/08/05 16:00:00" }))})`);
   ev(`handleQuake(${JSON.stringify(quake({ id: "7", originTime: "2026/08/05 17:00:00", cancelled: true }))})`);
   assert.ok(!hidden(), "an unrelated cancellation closed the takeover");
   ev(`handleQuake(${JSON.stringify(quake({ id: "6", originTime: "2026/08/05 16:00:00", cancelled: true }))})`);
-  assert.ok(hidden(), "the matching cancellation should have closed it");
+  assert.ok(!hidden(), "a red screen that just vanishes leaves everyone wondering");
+  assert.ok($("quake-banner").classList.contains("cancelled"));
+  assert.equal(txt("quake-sub"), ev('t("eewCancelled")'));
+  assert.match(txt("quake-remaining"), /10s/);
+  ev("const later = Date.now() + 10500; Date.now = () => later;");
+  await settle();
+  assert.ok(hidden(), "the cancelled alarm never closed");
 });
 
 test("malformed events never throw", async (t) => {
@@ -346,12 +381,24 @@ test("a feed that stopped updating dims and labels its panel", async (t) => {
                   feeds: { weather: { ok: true, stale: true }, fx: { ok: true, stale: false } } };
   const { $, ev } = boot(t, { api: { "/api/health": stale } });
   await settle();
-  assert.ok($("weather").classList.contains("is-stale"), "stale weather panel not marked");
-  assert.equal($("weather").getAttribute("data-stale"), "更新停止");
+  assert.ok($("weekly").classList.contains("is-stale"), "stale weather panel not marked");
+  assert.ok($("today").classList.contains("is-stale"), "an old observation still reads as the temperature now");
+  assert.equal($("weekly").getAttribute("data-stale"), "更新停止");
   assert.ok(!$("holiday-cell").classList.contains("is-stale"), "a fresh panel was marked");
   ev("markStalePanels({ feeds: { weather: { stale: false } } })");
-  assert.ok(!$("weather").classList.contains("is-stale"), "the mark did not clear");
-  assert.equal($("weather").getAttribute("data-stale"), null);
+  assert.ok(!$("weekly").classList.contains("is-stale"), "the mark did not clear");
+  assert.equal($("weekly").getAttribute("data-stale"), null);
+  assert.equal(ev("Object.keys(STALE_PANELS).filter((k) => [].concat(STALE_PANELS[k]()).includes(null)).join()"), "", "a feed without a panel");
+});
+
+test("a reconnected socket asks for what may have been pushed while it was gone", async (t) => {
+  const { ev, w } = boot(t);
+  await settle();
+  const real = w.fetch, asked = new Set();
+  w.fetch = async (u) => { asked.add(String(u).split("?")[0]); return real(u); };
+  ev("connectWS()");
+  await settle();
+  for (const u of ["/api/earthquake/recent", "/api/news", "/api/weather/warnings"]) assert.ok(asked.has(u), u);
 });
 
 test("a tsunami warning takes the screen over even below the 震度 threshold", async (t) => {
@@ -360,7 +407,7 @@ test("a tsunami warning takes the screen over even below the 震度 threshold", 
   const { ev, $ } = boot(t);
   await settle();
   const hidden = () => $("quake-overlay").classList.contains("hidden");
-  ev("hideQuake(); dismissedBase=null; minScale=45;");
+  ev("hideQuake(); dismissed.clear(); minScale=45;");
   ev(`handleQuake(${JSON.stringify(quake({ id: "t1", originTime: "2026/08/05 20:00:00", maxScale: 40, maxIntensity: "4", tsunami: "Watch" }))})`);
   assert.ok(hidden(), "an advisory alone should not bypass the threshold");
   ev(`handleQuake(${JSON.stringify(quake({ id: "t2", originTime: "2026/08/05 20:01:00", maxScale: 40, maxIntensity: "4", tsunami: "MajorWarning" }))})`);
@@ -373,7 +420,7 @@ test("dismissing an early bulletin does not silence an escalation of the same ev
   const { ev, $ } = boot(t);
   await settle();
   const hidden = () => $("quake-overlay").classList.contains("hidden");
-  ev("hideQuake(); dismissedBase=null; minScale=30;");
+  ev("hideQuake(); dismissed.clear(); minScale=30;");
   const eew = (o) => quake({ kind: "eew", id: "EV1", originTime: "2026/08/05 21:00:00", tsunami: "Unknown", ...o });
   ev(`handleQuake(${JSON.stringify(eew({ bulletin: "1", maxScale: 30, maxIntensity: "3" }))})`);
   ev("closeQuake()");
@@ -383,7 +430,7 @@ test("dismissing an early bulletin does not silence an escalation of the same ev
   ev(`handleQuake(${JSON.stringify(eew({ bulletin: "3", maxScale: 55, maxIntensity: "6弱" }))})`);
   assert.ok(!hidden(), "第3報 escalating to 6弱 must reopen the screen");
   // and a 地震情報 that gains a tsunami warning reopens too
-  ev("hideQuake(); dismissedBase=null;");
+  ev("hideQuake(); dismissed.clear();");
   ev(`handleQuake(${JSON.stringify(quake({ id: "q9", originTime: "2026/08/05 22:00:00", maxScale: 40, tsunami: "None" }))})`);
   ev("closeQuake()");
   ev(`handleQuake(${JSON.stringify(quake({ id: "q9", bulletin: "r2", originTime: "2026/08/05 22:00:00", maxScale: 40, tsunami: "Warning" }))})`);
@@ -393,7 +440,7 @@ test("dismissing an early bulletin does not silence an escalation of the same ev
 test("a 予報 is not worded as a warning, and P2P's 警報 of the same serial replaces it", async (t) => {
   const { ev, txt } = boot(t);
   await settle();
-  ev("hideQuake(); dismissedBase=null; minScale=30;");
+  ev("hideQuake(); dismissed.clear(); minScale=30;");
   const eew = (o) => quake({ kind: "eew", id: "EV7", originTime: "2026/08/05 21:00:00", tsunami: "Unknown", ...o });
   ev(`handleQuake(${JSON.stringify(eew({ bulletin: "3予報", warn: false, maxScale: 40, maxIntensity: "4", regions: [] }))})`);
   assert.equal(txt("quake-sub"), ev('t("eewForecastSub")'));
@@ -406,7 +453,7 @@ test("a 警報 always shows, outranks a 予報, and a 予報 never covers it", a
   await settle();
   const hidden = () => $("quake-overlay").classList.contains("hidden");
   const eew = (o) => quake({ kind: "eew", originTime: "2026/08/05 21:00:00", tsunami: "Unknown", ...o });
-  ev("hideQuake(); dismissedBase=null; minScale=45;");
+  ev("hideQuake(); dismissed.clear(); minScale=45;");
   // a 予報 below this tablet's threshold stays off; a 警報 shows whatever the threshold
   ev(`handleQuake(${JSON.stringify(eew({ id: "A", bulletin: "1予報", warn: false, maxScale: 40, maxIntensity: "4" }))})`);
   assert.ok(hidden());
@@ -418,7 +465,7 @@ test("a 警報 always shows, outranks a 予報, and a 予報 never covers it", a
   ev(`handleQuake(${JSON.stringify(eew({ id: "B", bulletin: "1予報", warn: false, maxScale: 40, maxIntensity: "4" }))})`);
   assert.equal(ev("shownEvent.id"), "A", "a 予報 covered a 警報");
   // a dismissed 予報 does not hold back its quake's 警報, even one of unknown intensity
-  ev("hideQuake(); dismissedBase=null;");
+  ev("hideQuake(); dismissed.clear();");
   ev(`handleQuake(${JSON.stringify(eew({ id: "C", bulletin: "1予報", warn: false, maxScale: 40, maxIntensity: "4" }))})`);
   assert.ok($("quake-overlay").classList.contains("is-live"), "a 予報 also gets the frame");
   ev("closeQuake()");
@@ -429,11 +476,208 @@ test("a 警報 always shows, outranks a 予報, and a 予報 never covers it", a
 test("a replay of the bulletin already on screen keeps its countdown", async (t) => {
   const { ev, txt } = boot(t);
   await settle();
-  ev("hideQuake(); dismissedBase=null; minScale=30;");
+  ev("hideQuake(); dismissed.clear(); minScale=30;");
   ev(`handleQuake(${JSON.stringify(quake({ id: "r1", originTime: "2026/08/05 23:00:00", holdFor: 40 }))})`);
   assert.match(txt("quake-remaining"), /40s/);
   ev(`handleQuake(${JSON.stringify(quake({ id: "r1", originTime: "2026/08/05 23:00:00", holdFor: 90 }))})`);
   assert.match(txt("quake-remaining"), /40s/, "the replay restarted the countdown");
+});
+
+// ---- one quake, from the first forecast to the last report -------------------
+const eewOf = (o = {}) => quake({ kind: "eew", id: "20260805210003", originTime: "2026/08/05 21:00:00", tsunami: "Unknown",
+                                  bulletin: "1", report: 1, warn: false, maxScale: 30, maxIntensity: "3", regions: [], ...o });
+const CITIES = [{ id: "tokyo", name: "東京", lat: 35.69, lon: 139.69 }, { id: "osaka", name: "大阪", lat: 34.69, lon: 135.5 }];
+// a map that only records what it is given; 東京 lies in 東京都２３区
+const recordMap = (ev) => ev(`var painted = [], wave = [];
+  window.QuakeMap = { init() {}, paint(s) { painted.push(s); }, setWave(w) { wave.push(w); },
+                      areaAt(lat) { return lat === 35.69 ? "東京都２３区" : ""; } };`);
+
+test("the 地震情報 of the quake on screen takes its EEW's place, even below the threshold", async (t) => {
+  const { ev, $, txt } = boot(t);
+  await settle();
+  const hidden = () => $("quake-overlay").classList.contains("hidden");
+  ev("minScale=30;");
+  ev(`handleQuake(${JSON.stringify(eewOf({ holdFor: 100 }))})`);
+  assert.ok(!hidden());
+  // measured 2, forecast 3: a screen still saying 3 would be wrong
+  const own = quake({ id: "p2p", originTime: "2026/08/05 21:00:00", eewId: "20260805210003", forecast: "3", maxScale: 20, maxIntensity: "2" });
+  ev(`handleQuake(${JSON.stringify(own)})`);
+  assert.equal(txt("quake-badge"), "2");
+  assert.ok(!$("quake-overlay").classList.contains("is-eew"));
+  assert.match(txt("q-forecast"), /3/);
+  assert.match(txt("quake-remaining"), /100s/, "news below the threshold must not hold the screen longer");
+  // the same strength from some other quake stays off it
+  ev(`handleQuake(${JSON.stringify(quake({ id: "x", originTime: "2026/08/05 20:30:00", maxScale: 20, maxIntensity: "2" }))})`);
+  assert.equal(ev("shownEvent.id"), "p2p");
+});
+
+test("a stronger 第N報 starts the hold afresh; one revised below the threshold only updates", async (t) => {
+  const { ev, txt } = boot(t);
+  await settle();
+  ev("minScale=30;");
+  ev(`handleQuake(${JSON.stringify(eewOf({ holdFor: 50 }))})`);
+  assert.equal(txt("quake-serial"), "第1報");
+  ev(`handleQuake(${JSON.stringify(eewOf({ bulletin: "2", report: 2, maxScale: 40, maxIntensity: "4", holdFor: 120 }))})`);
+  assert.equal(txt("quake-serial"), "第2報");
+  assert.match(txt("quake-remaining"), /120s/);
+  ev(`handleQuake(${JSON.stringify(eewOf({ bulletin: "3", report: 3, final: true, maxScale: 20, maxIntensity: "2", holdFor: 90 }))})`);
+  assert.equal(txt("quake-badge"), "2", "the forecast was revised down");
+  assert.match(txt("quake-serial"), /第3報 .+/, "the last one says so");
+  assert.match(txt("quake-remaining"), /120s/);
+});
+
+test("an aftershock's weaker report does not cover a live 警報", async (t) => {
+  const { ev } = boot(t);
+  await settle();
+  ev("minScale=30;");
+  ev(`handleQuake(${JSON.stringify(eewOf({ warn: true, maxScale: 50, maxIntensity: "5強" }))})`);
+  const other = (o) => quake({ id: "o", originTime: "2026/08/05 20:55:00", ...o });
+  ev(`handleQuake(${JSON.stringify(other({ maxScale: 50, maxIntensity: "5強" }))})`);
+  assert.equal(ev("shownEvent.kind"), "eew", "as strong is not stronger");
+  ev(`handleQuake(${JSON.stringify(other({ bulletin: "2", maxScale: 60, maxIntensity: "6強" }))})`);
+  assert.equal(ev("shownEvent.id"), "o");
+});
+
+test("a standing tsunami warning takes the screen once, not with every aftershock", async (t) => {
+  const { ev, $, txt } = boot(t);
+  await settle();
+  const hidden = () => $("quake-overlay").classList.contains("hidden");
+  ev("minScale=45;");
+  const small = (o) => quake({ maxScale: 30, maxIntensity: "3", tsunami: "Warning", ...o });
+  ev(`handleQuake(${JSON.stringify(small({ id: "a1", tsunamiAlarm: false }))})`);
+  assert.ok(hidden(), "an aftershock under a warning already announced took the screen");
+  ev(`handleQuake(${JSON.stringify(small({ id: "a2", originTime: "2026/08/05 11:00:00", tsunamiAlarm: true, tsunamiGrade: "MajorWarning" }))})`);
+  assert.ok(!hidden());
+  assert.match(txt("q-tsunami"), /大津波警報/);
+  assert.ok($("q-tsunami").classList.contains("major"));
+  // the grade 気象庁 has in force beats the report's vague "some warning"
+  ev(`handleQuake(${JSON.stringify(small({ id: "a2", bulletin: "2", originTime: "2026/08/05 11:00:00", tsunamiAlarm: false, tsunamiGrade: "Watch" }))})`);
+  assert.match(txt("q-tsunami"), /津波注意報/);
+  assert.ok($("q-tsunami").classList.contains("watch"));
+});
+
+test("this city: its 震度, and the seconds until the S wave", async (t) => {
+  const { ev, $, txt } = boot(t, { api: { "/api/cities": CITIES } });
+  await settle();
+  recordMap(ev);
+  ev("minScale=30; var now = 5000; performance.now = () => now;");
+  const wave = { age: 10, km: [0, 100], p: [2, 16], s: [4, 28], arrive: { tokyo: 28.4 } };
+  ev(`handleQuake(${JSON.stringify(eewOf({ wave, areas: [{ name: "東京都２３区", scale: 40 }] }))})`);
+  assert.match(txt("q-here-name"), /^東京/);
+  assert.equal(txt("q-here-badge"), "4");
+  assert.equal(txt("q-arrival-sec"), "19");         // 28.4 s after the quake, 10 of them gone
+  assert.equal(ev("wave.at(-1).started"), 5000 - 10000);
+  assert.ok(ev("painted.at(-1).home.show"), "the city must be on the map while the shaking is on its way");
+  ev("now += 18000; tickArrival();");
+  assert.equal(txt("q-arrival-sec"), "1");
+  ev("now += 1000; tickArrival();");
+  assert.equal(txt("q-arrival-sec"), "");
+  assert.ok($("q-arrival").classList.contains("arrived"));
+  ev("now += 21000; tickArrival();");
+  assert.ok($("q-arrival").classList.contains("hidden"));
+  ev("closeQuake()");
+  assert.equal(ev("wave.at(-1)"), null, "the wave timer outlived the screen");
+  // a report that says nothing of this city says nothing about it
+  ev(`handleQuake(${JSON.stringify(quake({ id: "z", originTime: "2026/08/05 23:00:00", areas: [{ name: "石狩地方北部", scale: 50 }] }))})`);
+  assert.ok($("q-here").classList.contains("hidden") && $("q-arrival").classList.contains("hidden"));
+});
+
+test("an alarm for another quake shows even while a cancelled one is still saying so", async (t) => {
+  const { ev, $, txt } = boot(t);
+  await settle();
+  ev("minScale=30;");
+  const strong = eewOf({ id: "A", warn: true, maxScale: 50, maxIntensity: "5強" });
+  ev(`handleQuake(${JSON.stringify(strong)})`);
+  ev(`handleQuake(${JSON.stringify({ ...strong, cancelled: true })})`);
+  ev(`handleQuake(${JSON.stringify(eewOf({ id: "B", warn: true, maxScale: 45, maxIntensity: "5弱" }))})`);
+  assert.equal(txt("quake-badge"), "5弱");
+  assert.equal(txt("quake-sub"), ev('t("eewSub")'));
+  assert.ok($("quake-banner").classList.contains("warning"));
+  assert.match(txt("quake-remaining"), /90s/);
+});
+
+test("a late copy of a report never cuts the hold short", async (t) => {
+  const { ev, txt } = boot(t);
+  await settle();
+  ev(`handleQuake(${JSON.stringify(quake({ holdFor: 120 }))})`);
+  ev(`handleQuake(${JSON.stringify(quake({ id: "p2p", bulletin: "DetailScale", holdFor: 39 }))})`);
+  assert.match(txt("quake-remaining"), /120s/);
+});
+
+test("a tsunami warning that comes later takes a full hold; what only shook does not cover it", async (t) => {
+  const { ev, txt } = boot(t);
+  await settle();
+  ev("minScale=30;");
+  const sea = quake({ maxScale: 40, maxIntensity: "4", tsunami: "Checking", tsunamiAlarm: false, holdFor: 20 });
+  ev(`handleQuake(${JSON.stringify(sea)})`);
+  ev(`handleQuake(${JSON.stringify({ ...sea, tsunami: "Warning", tsunamiAlarm: true, tsunamiGrade: "Warning", holdFor: 120 })})`);
+  assert.match(txt("quake-remaining"), /120s/, "same bulletin, but the warning is news");
+  ev(`handleQuake(${JSON.stringify(quake({ id: "inland", originTime: "2026/08/05 09:58:00", maxScale: 50, tsunami: "None", tsunamiAlarm: false }))})`);
+  assert.equal(ev("shownEvent.id"), "1");
+});
+
+test("a browse of the quake being reported follows its reports", async (t) => {
+  const flash = quake({ hypocenter: { name: "調査中", depth: -1, magnitude: -1 }, maxScale: 40, maxIntensity: "4" });
+  const { ev, $, txt } = boot(t, { api: { "/api/earthquake/recent": [flash] } });
+  await settle();
+  ev("minScale=50;");
+  $("quake-toggle").click();
+  assert.equal(txt("q-epicenter"), "調査中");
+  ev(`handleQuake(${JSON.stringify(quake({ bulletin: "2", maxScale: 40, maxIntensity: "4" }))})`);
+  assert.equal(txt("q-epicenter"), "東京湾");
+  assert.ok(!$("quake-overlay").classList.contains("is-live"), "still a browse");
+});
+
+test("a quake shown before the map file is in gets this city's 震度 once it is", async (t) => {
+  const { ev, $, txt } = boot(t, { api: { "/api/cities": CITIES } });
+  await settle();
+  ev("window.QuakeMap = { init() {}, paint() {}, areaAt() { return ''; } }");
+  ev(`handleQuake(${JSON.stringify(quake({ areas: [{ name: "東京都２３区", scale: 40 }] }))})`);
+  assert.ok($("q-here").classList.contains("hidden"));
+  recordMap(ev);
+  ev(`document.getElementById("quake-map").dispatchEvent(new Event("mapready"))`);
+  assert.equal(txt("q-here-badge"), "4");
+  assert.equal(ev("painted.length"), 1);
+});
+
+test("an empty 🗾 screen carries no caption of the last alarm", async (t) => {
+  const { ev, $, txt } = boot(t);
+  await settle();
+  ev("minScale=30;");
+  ev(`handleQuake(${JSON.stringify(eewOf())})`);
+  ev("closeQuake()");
+  $("quake-toggle").click();
+  assert.equal(txt("quake-sub"), ev('t("noQuake")'));
+  assert.equal(txt("quake-caption"), ev('t("maxIntensity")'));
+});
+
+test("browsing opens on the whole country; a quake picked from the list, or a tap on the map, zooms", async (t) => {
+  const list = [quake({ id: "b1" }), quake({ id: "b2", originTime: "2026/08/04 09:00:00" })];
+  const { ev, $, txt } = boot(t, { api: { "/api/earthquake/recent": list } });
+  await settle();
+  recordMap(ev);
+  $("quake-toggle").click();
+  assert.equal(ev("painted.at(-1).whole"), true);
+  assert.match(txt("q-origin"), /8月5日/, "a quake of some other day needs its date");
+  $("quake-recent").querySelectorAll(".rq-item")[1].click();
+  assert.equal(ev("painted.at(-1).whole"), false);
+  assert.equal(ev("shownEvent.id"), "b2");
+  $("quake-map").click();
+  assert.equal(ev("painted.at(-1).whole"), true);
+  $("quake-zoom").click();
+  assert.equal(ev("painted.at(-1).whole"), false);
+  assert.equal(ev("painted.at(-1).session"), null, "a browse has no takeover's frame to keep");
+  assert.equal(ev("wave.at(-1)"), null, "an old quake has no waves on their way");
+});
+
+test("nothing that keeps moving on the quake screen runs at the display's own frame rate", () => {
+  // the tablets have no GPU to speak of: a 60 fps animation there is a CPU core for two minutes
+  const css = fs.readFileSync(path.join(FE, "style.css"), "utf8");
+  const quakeCss = css.slice(css.indexOf("Earthquake overlay"));
+  for (const [, rule] of quakeCss.matchAll(/\banimation:\s*([^;]+infinite[^;]*);/g)) assert.match(rule, /steps\(/, rule);
+  for (const f of ["quake.js", "map.js"]) {
+    assert.doesNotMatch(fs.readFileSync(path.join(FE, f), "utf8"), /requestAnimationFrame/, f);
+  }
 });
 
 test("the settings panel closes on a backdrop tap and sits below the quake overlay", async (t) => {
@@ -445,8 +689,254 @@ test("the settings panel closes on a backdrop tap and sits below the quake overl
   assert.ok($("settings-overlay").classList.contains("hidden"), "a tap on the backdrop did not close it");
   // z-order is CSS, which jsdom does not apply: pin it from the stylesheet text
   const css = fs.readFileSync(path.join(FE, "style.css"), "utf8");
-  const z = (sel) => Number((css.match(new RegExp(sel.replace(/[#.]/g, "\\$&") + "\\s*\\{[^}]*z-index:\\s*(\\d+)")) || [])[1]);
-  assert.ok(z("#settings-overlay") < z("#quake-overlay"), `settings z=${z("#settings-overlay")} must be below quake z=${z("#quake-overlay")}`);
+  const z = (sel) => Number((css.match(new RegExp(sel.replace(/[#.]/g, "\\$&") + "[^{}]*\\{[^}]*z-index:\\s*(\\d+)")) || [])[1]);
+  for (const sel of ["#settings-overlay", "#sheet-overlay", "body.night::after"]) {
+    assert.ok(z(sel) < z("#quake-overlay"), `${sel} z=${z(sel)} must be below quake z=${z("#quake-overlay")}`);
+  }
+  assert.ok(z("body.night::after") < z("#alert-banner"), "night dimming must not dim the alert banner");
+});
+
+// ------------------------------------------------------------- dashboard
+test("every weather picture the backend can name is drawn; an unknown one is left blank", async (t) => {
+  const { ev } = boot(t);
+  await settle();
+  const kinds = ["sun", "moon", "cloud", "rain", "heavy", "storm", "snow", "blizzard", "sleet", "thunder", "fog"];
+  for (const a of kinds) {
+    assert.match(ev(`wxIcon("${a}")`), /^<svg/, a);
+    for (const b of kinds) {
+      if (a !== b) assert.match(ev(`wxIcon("${a}>${b}")`), /wx-then/, `${a}>${b}`);
+    }
+  }
+  for (const s of ["sun+cloud", "cloud+moon", "sun+thunder", "snow+rain", "rain+cloud"]) assert.match(ev(`wxIcon("${s}")`), /^<svg/, s);
+  for (const s of ["", null, "☀️", "nope", "nope>sun"]) assert.equal(ev(`wxIcon(${JSON.stringify(s)})`), "");
+  // a picture must never carry "undefined"/NaN geometry
+  assert.doesNotMatch(ev(`["storm","blizzard","sleet","sun+rain","moon>snow"].map(wxIcon).join("")`), /undefined|NaN/);
+});
+
+test("the hourly strip: 今 is what the station reads, and the rain row exists only when it rains", async (t) => {
+  const { ev, $, txt } = boot(t);
+  await settle();
+  const temps = () => [...$("hourly").querySelectorAll(".hour-temp")].map((e) => e.textContent).join(",");
+  assert.equal(temps(), "30,28,27,26", "29.6 observed → 30");
+  assert.match(txt("hourly"), /0\.2mm/);
+  ev("renderHourly(lastHourly.map((h) => ({ ...h, precip: 0 })))");
+  assert.equal($("hourly").querySelectorAll(".hour-precip").length, 0);
+  assert.ok($("hourly").classList.contains("is-dry"));
+  ev("lastWeather = null; renderHourly([{ hour: 1, temp: null, icon: '', precip: 0 }])");   // nothing known: no line, no NaN
+  assert.equal(temps(), "--");
+  assert.equal($("hourly").querySelector("svg"), null);
+});
+
+test("the temperature line never overshoots its points", async (t) => {
+  const { ev } = boot(t);
+  await settle();
+  const ys = ev("smoothPath([[0, 10], [100, 10], [200, 90], [300, 90], [400, 20]])").match(/-?[\d.]+/g).map(Number).filter((_, i) => i % 2);
+  assert.ok(Math.min(...ys) >= 10 && Math.max(...ys) <= 90, `control points left the data's range: ${ys}`);
+});
+
+test("a holiday is red in the weekly strip whatever its weekday", async (t) => {
+  const { $ } = boot(t, { api: { "/api/holiday": [{ date: "2026-08-11", name: "山の日" }] } });
+  await settle();
+  const red = [...$("weekly").children].filter((d) => d.classList.contains("is-sun")).map((d) => d.querySelector(".d-md").textContent);
+  assert.deepEqual(red, ["8/9", "8/11"], "Sunday and 山の日 (a Tuesday)");
+});
+
+test("warnings in force are chips beside the city; level 4 also takes the banner, ahead of NERV", async (t) => {
+  const items = [{ code: "43", name: "大雨危険警報", level: 4, leveled: true }, { code: "14", name: "雷注意報", level: 2, leveled: false }];
+  const { ev, $, txt } = boot(t, { api: { "/api/weather/warnings": { known: true, items } } });
+  await settle();
+  const chips = [...$("chips").querySelectorAll(".c-warn")];
+  assert.deepEqual(chips.map((c) => c.textContent), ["レベル4大雨危険警報", "雷注意報"]);
+  assert.ok(chips[0].classList.contains("lv4"));
+  assert.match(txt("alert-banner"), /東京 レベル4大雨危険警報/);
+  ev(`renderAlertBanner([{ title: "【津波警報】", banner: true, ts: Date.now() / 1000 }])`);
+  assert.deepEqual([...$("alert-banner").querySelectorAll(".b-line")].map((e) => e.textContent), ["東京 レベル4大雨危険警報", "【津波警報】"]);
+  ev("lastWarnings = []; renderAlertBanner([]); renderChips()");
+  assert.ok($("alert-banner").classList.contains("hidden"));
+  assert.equal($("chips").children.length, 0);
+});
+
+test("one 'unknown' keeps the warnings shown; a second says so instead of implying none", async (t) => {
+  const api = { "/api/weather/warnings": { known: true, items: [{ code: "05", name: "暴風警報", level: 3, leveled: false }] } };
+  const { ev, w, txt } = boot(t, { api });
+  await settle();
+  const real = w.fetch;
+  w.fetch = async (u) => (String(u).includes("/weather/warnings") ? { ok: true, json: async () => ({ known: false, items: [] }) } : real(u));
+  await ev("loadWarnings()");
+  assert.match(txt("chips"), /暴風警報/);
+  await ev("loadWarnings()");
+  assert.doesNotMatch(txt("chips"), /暴風警報/);
+  assert.match(txt("chips"), /取得できません/);
+});
+
+test("another city: its name at once, none of the old one's weather, and asked again until it answers", async (t) => {
+  const storm = { known: true, items: [{ code: "33", name: "大雨特別警報", level: 5, leveled: true }] };
+  const { ev, $, txt, w } = boot(t, { api: { "/api/weather/warnings": storm } });
+  await settle();
+  assert.match(txt("alert-banner"), /^東京 レベル5大雨特別警報/);
+  const real = w.fetch;
+  let up = false;
+  w.fetch = async (u) => {
+    if (!String(u).includes("city=osaka")) return real(u);
+    const body = !up ? {} : String(u).includes("/warnings") ? storm
+      : String(u).includes("/hourly") ? API["/api/weather/hourly"] : { ...API["/api/weather"], city: "大阪" };
+    return { ok: true, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  ev("var retry; startColdStartRetry = (loaders) => { retry = loaders; }");
+  $("city-options").children[1].click();
+  assert.equal(txt("city"), "大阪");
+  assert.ok($("alert-banner").classList.contains("hidden"), "東京's warning under 大阪's name");
+  await settle();
+  ev(`lang = "zh"; applyI18n(); lang = "ja"; applyI18n()`);
+  assert.equal(txt("city"), "大阪");
+  assert.doesNotMatch(txt("today"), /29\.6/, "東京's temperature under 大阪's name");
+  assert.ok($("weekly").classList.contains("other-city") && $("hourly").classList.contains("other-city"));
+  assert.ok(ev("retry.every((l) => !l.has())"));
+  up = true;
+  ev("retry.forEach((l) => l.load())");
+  await settle();
+  assert.match(txt("today"), /29\.6/);
+  assert.match(txt("alert-banner"), /^大阪 レベル5/);
+  assert.equal(w.document.querySelectorAll(".other-city").length, 0);
+  assert.ok(ev("retry.every((l) => l.has())"));
+});
+
+test("chips: a warning outranks the update notice, and +N leads to whatever it hides", async (t) => {
+  const { ev, w } = boot(t);
+  await settle();
+  ev(`lastWarnings = [{ name: "大雨警報", level: 3, leveled: true }]; updateReady = true;
+      lastRain = [0, 0, 5, 5].map((mm, i) => ({ ts: Date.now() / 1000 - 60 + i * 600, mm })); renderChips()`);
+  assert.deepEqual([...w.document.querySelectorAll("#chips .chip")].map((c) => c.className.split(" ")[1]),
+                   ["c-warn", "c-update", "c-rain"]);
+  ev("lastWarnings = []; renderChips(); openWarnings()");
+  assert.match(w.document.querySelector(".sheet-chips").textContent, /雨/);
+  ev("reloadPage = () => { window.reloaded = 1; }; updateReady = false; renderChips(); updateReady = true; renderChips(); openWarnings()");
+  w.document.querySelector(".sheet-chips .c-update").click();
+  assert.equal(w.reloaded, 1, "folded into +N, the update could not be reached");
+});
+
+test("rain within the hour: when it starts, when it stops, and drizzle that is not worth a word", async (t) => {
+  const { ev } = boot(t);
+  await settle();
+  const look = (mm, lag = 0) => ev(`JSON.stringify(rainOutlook(${JSON.stringify(mm)}.map((v, i) => ({ ts: 1000000 + i * 600, mm: v })), 1000000 + ${lag}))`);
+  assert.equal(look([0, 0, 0, 0, 0, 0, 0]), "null");
+  assert.equal(look([0, 0, 5, 5, 5, 0, 0]), '{"key":"rainIn","n":20}');
+  assert.equal(look([0, 0, 5, 5, 5, 0, 0], 480), '{"key":"rainIn","n":10}', "counts down between polls");
+  assert.equal(look([0, 5, 5, 5, 5, 5, 5], 300), '{"key":"rainSoon"}');
+  assert.equal(look([0, 0, 0.5, 0, 0, 0, 0]), "null", "one step of the lightest class");
+  assert.equal(look([0, 0, 0.5, 0.5, 0, 0, 0]), '{"key":"rainIn","n":20}');
+  assert.equal(look([5, 5, 0, 0, 0, 0, 0]), '{"key":"rainStops","n":20}');
+  assert.equal(look([5, 0, 5, 5, 5, 5, 5]), '{"key":"rainOn"}', "a ten-minute pause is not the end of it");
+  assert.equal(look([2, 0, 0, 0, 0, 0, 5]), '{"key":"rainStops","n":10}', "50 dry minutes are not 'rain for an hour'");
+  assert.equal(look([5]), "null", "nothing known about the next hour");
+  assert.equal(look([5, 5, 5, 5, 5, 5, 5], 3000), "null", "an observation this old says nothing about now");
+  assert.equal(ev("rainOutlook([], 0)"), null);
+});
+
+test("a tapped headline opens in full with its QR code; a tap closes it", async (t) => {
+  const { ev, $, txt } = boot(t);
+  await settle();
+  $("news-japan").children[0].click();
+  assert.ok(!$("sheet-overlay").classList.contains("hidden"));
+  assert.equal(txt("sheet-title"), "主要ニュース");
+  assert.equal($("sheet-qr").getAttribute("src"), "/api/news/qr.svg?u=b");
+  $("sheet-overlay").click();
+  assert.ok($("sheet-overlay").classList.contains("hidden"));
+  ev(`openNewsSheet({ title: "x", link: "" }, "ja")`);
+  assert.ok($("sheet-qr-box").classList.contains("hidden"), "no link, no code");
+});
+
+test("headline ages count on without a new fetch", async (t) => {
+  const { ev, $ } = boot(t);
+  await settle();
+  assert.equal(ev("agoText(Date.now() / 1000 - 30)"), "たった今");
+  assert.equal(ev("agoText(Date.now() / 1000 - 5 * 60)"), "5分前");
+  assert.equal(ev("agoText(Date.now() / 1000 - 3 * 3600)"), "3時間前");
+  assert.equal(ev("agoText(Date.now() / 1000 - 50 * 3600)"), "2日前");
+  assert.equal(ev("agoText(undefined)") + ev("agoText('x')"), "");
+  ev(`fillNewsList("news-ai", [{ title: "a", ts: Math.floor(Date.now() / 1000) - 59 * 60 - 5 }], "zh")`);
+  const ago = $("news-ai").querySelector(".n-ago");
+  assert.ok(ago.textContent === "59分前" && ago.classList.contains("fresh"));
+  ev("const later = Date.now() + 120000; Date.now = () => later; updateNewsAges()");
+  assert.ok(ago.textContent === "1時間前" && !ago.classList.contains("fresh"));
+});
+
+test("an AI source still being fetched is asked again within seconds, not at the next poll", async (t) => {
+  const { ev, w } = boot(t);
+  await settle();
+  const real = w.fetch;
+  let asked = 0;
+  w.fetch = async (u) => {
+    if (!String(u).includes("/api/news")) return real(u);
+    const body = { ai: asked++ ? [{ title: "late", source: "s" }] : [], aiPending: asked === 1, japan: [] };
+    return { ok: true, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  ev("var delays = []; const st = setTimeout; setTimeout = (f, ms) => st(f, ms === NEWS_PENDING_MS ? (delays.push(ms), 0) : ms)");
+  await ev("loadNews()");
+  await settle();
+  assert.equal(asked, 2, "asked once more, and no further once it is there");
+  assert.equal(ev("lastNews.ai[0].title"), "late");
+});
+
+test("switching source then language does not bring the old source's headlines back", async (t) => {
+  const { ev, txt } = boot(t);
+  await settle();
+  ev(`resetAiColumn("ja"); lang = "en"; applyI18n()`);
+  assert.doesNotMatch(txt("news-ai"), /AI headline/);
+});
+
+test("after an upgrade the page reloads itself, but never under an open overlay", async (t) => {
+  const { ev } = boot(t, { api: { "/api/config": { ...API["/api/config"], build: "aaa" } } });
+  await settle();
+  ev("var reloads = 0; reloadPage = () => { reloads++; }");
+  ev(`bootBuild = ""; checkBuild("aaa")`);          // /api/config failed at boot
+  ev(`checkBuild("aaa"); checkBuild(undefined)`);
+  assert.equal(ev("reloads"), 0, "same build, or a backend that does not say");
+  ev(`openSettings(); checkBuild("bbb")`);
+  assert.equal(ev("reloads"), 0, "someone is in the settings");
+  ev(`closeSettings(); handleQuake(${JSON.stringify(quake())}); checkBuild("bbb")`);
+  assert.equal(ev("reloads"), 0, "an earthquake is on screen");
+  ev(`closeQuake(); checkBuild("bbb")`);
+  assert.equal(ev("reloads"), 1);
+  // out of an API fullscreen a page cannot get back in by itself: ask for the tap
+  ev(`isFullscreen = () => true; checkBuild("bbb")`);
+  assert.equal(ev("reloads"), 1);
+  ev(`document.querySelector(".c-update").click()`);
+  assert.equal(ev("reloads"), 2);
+});
+
+test("after midnight the forecast is asked for until it has moved on to the new day", async (t) => {
+  const { ev } = boot(t);
+  await settle();
+  ev(`var chains = {}; startColdStartRetry = (l, ms, key) => { chains[key] = l; };
+      dayHooks.forEach((fn) => fn())`);
+  const stale = (first) => ev(`lastWeather = { today: {}, weekly: [{ date: ${first} }] }; !chains["weather-day"][0].has()`);
+  assert.ok(stale("jstDateISO()"), "the strip still starts with what is now today");
+  assert.ok(!stale(`"2999-01-01"`));
+});
+
+test("a page that comes back into view refreshes everything at once", async (t) => {
+  const { ev, w } = boot(t);
+  await settle();
+  const real = w.fetch, asked = new Set();
+  w.fetch = async (u) => { asked.add(String(u).split("?")[0]); return real(u); };
+  ev(`document.dispatchEvent(new window.Event("visibilitychange"))`);
+  await settle();
+  for (const u of ["/api/weather", "/api/weather/hourly", "/api/weather/warnings", "/api/weather/rain", "/api/news",
+                   "/api/fx", "/api/anime", "/api/holiday", "/api/earthquake/current", "/api/health"]) {
+    assert.ok(asked.has(u), `${u} was not asked`);
+  }
+});
+
+test("the anime panel marks what is on, and tells 'all aired' from 'no schedule'", async (t) => {
+  const { ev, $, txt } = boot(t);
+  await settle();
+  ev(`jstMinutes = () => 22 * 60 + 10; renderAnime([{ time: "22:00", title: "放送中" }, { time: "23:00", title: "これから" }])`);
+  assert.deepEqual([...$("anime-body").querySelectorAll(".on-air")].map((e) => e.textContent), ["22:00 放送中"]);
+  ev(`renderAnime([{ time: "20:00", title: "もう終わり" }])`);
+  assert.match(txt("anime-body"), /終わりました/);
+  ev("renderAnime([])");
+  assert.equal(txt("anime-body"), "準備中");
 });
 
 test("the custom link: set in settings, shows a top-bar button, frames the page", async (t) => {
@@ -679,6 +1169,7 @@ function spyRadarTimers(w) {
   return { live, delays, idle };
 }
 const radarRain = (w) => [...w.document.querySelectorAll("#radar-map .radar-rain")];
+const radarLoaded = (w) => w.document.querySelectorAll("#radar-map img").forEach((i) => i.dispatchEvent(new w.Event("load")));   // jsdom loads none
 const shownRain = (w) => radarRain(w).filter((l) => l.classList.contains("on"));
 
 test("tapping the today card opens the radar: one base image, one rain image per frame, city at the centre", async (t) => {
@@ -702,6 +1193,8 @@ test("tapping the today card opens the radar: one base image, one rain image per
   assert.equal(radarRain(w).length, RADAR.frames.length);
   assert.deepEqual(shownRain(w), [radarRain(w)[0]], "only the first frame should be visible");
   assert.equal(txt("radar-time"), "20:40");
+  assert.equal(txt("radar-kind"), "データ取得中…", "an image still on its way is not a dry sky");
+  radarLoaded(w);
   assert.equal(txt("radar-kind"), "実況");
   assert.ok($("radar-status").classList.contains("hidden"));
   // the backend stitches the tiles: no tile grid in the page, one image per layer,
@@ -736,6 +1229,10 @@ test("the radar loop plays every frame, holds the last one, then wraps", async (
   ev("openRadar()");
   await settle();
   assert.deepEqual(spy.delays, [ev("RADAR_FRAME_MS")]);
+  ev("radarStep()");
+  assert.deepEqual(shownRain(w), [radarRain(w)[0]], "moved on to a frame that has not arrived");
+  assert.equal(spy.delays.at(-1), ev("RADAR_WAIT_MS"));
+  radarLoaded(w);
   const last = RADAR.frames.length - 1;
   for (let i = 1; i <= last; i++) {
     ev("radarStep()");
@@ -775,9 +1272,11 @@ test("closing the radar stops the loop and frees every layer", async (t) => {
   $("today").click();
   await settle();
   assert.deepEqual(spy.idle, [5 * 60 * 1000], "a wall tablet must return to the dashboard by itself");
+  const images = [...w.document.querySelectorAll("#radar-map img")];
   $("radar-close").click();
   assert.ok($("radar-overlay").classList.contains("hidden"));
   assert.equal($("radar-map").children.length, 0, "images left in the DOM");
+  assert.ok(images.length && images.every((i) => !i.hasAttribute("src")), "removed images still downloading hold every connection");
   assert.equal(spy.live.size, 0, "the animation kept running");
   assert.equal(ev("radarTimer"), null);
   assert.equal(ev("radarIdleTimer"), null);
@@ -795,6 +1294,7 @@ test("the radar asks for images of the new size on a new viewport", async (t) =>
   await settle();
   ev("openRadar()");
   await settle();
+  radarLoaded(w);
   ev("radarStep(); radarStep();");
   Object.defineProperty(w, "innerWidth", { value: 400, configurable: true });
   Object.defineProperty(w, "innerHeight", { value: 1200, configurable: true });
@@ -838,7 +1338,8 @@ test("a rain frame whose image failed is labelled, not shown as a dry sky; one r
   w.setTimeout = (fn, ms, ...a) => (ms === ev("RADAR_RETRY_MS") ? (retries.push(fn), 0) : st(fn, ms, ...a));
   ev("openRadar()");
   await settle();
-  const fail = (img) => img.dispatchEvent(new w.Event("error"));
+  const fail = (img) => { delete img.dataset.loaded; img.dispatchEvent(new w.Event("error")); };
+  radarLoaded(w);
   const bad = radarRain(w)[1];
   fail(bad);
   assert.equal(txt("radar-kind"), "実況", "frame 0 loaded fine and must keep its label");
@@ -1146,7 +1647,7 @@ test("a system takeover shows no rain, and drops the rain of a 🗾 browse it re
     assert.ok(!$("quake-overlay").classList.contains("hidden"), q.kind);
     assert.equal(map.count("fetch"), 0, `${q.kind}: rain asked for on a takeover`);
     assert.ok($("quake-rain").classList.contains("hidden"));
-    ev("hideQuake(); dismissedBase=null;");
+    ev("hideQuake(); dismissed.clear();");
   }
   browse(ev);
   await settle();

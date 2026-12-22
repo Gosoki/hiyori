@@ -4,6 +4,8 @@
 // the only module with top-level code that runs, so every function it calls is
 // already defined by the time init() executes.
 
+document.querySelectorAll("[data-icon]").forEach((el) => { el.innerHTML = uiIcon(el.dataset.icon); });
+
 // ---- settings panel --------------------------------------------------------
 function buildLangOptions() {
   const wrap = document.getElementById("lang-options");
@@ -34,9 +36,7 @@ function buildCityOptions() {
       cityId = c.id;
       localStorage.setItem("city", c.id);
       buildCityOptions();
-      lastWeatherKey = lastHourlyKey = "";   // a city switch must always repaint, even Tokyo→Osaka→Tokyo
-      loadWeather();      // switch immediately
-      loadHourly();
+      switchCity();
     };
     wrap.appendChild(b);
   });
@@ -118,7 +118,7 @@ document.getElementById("night-btn").onclick = () => {
 
 // ---- custom link (per device) ----------------------------------------------
 // One page of the household's own (e.g. a home-control panel) behind a top-bar
-// button, framed full screen. Icon = that site's /favicon.ico, 🔗 if it has none.
+// button, framed full screen. Icon = that site's /favicon.ico, a link sign if it has none.
 // The overlay sits below the quake overlay and closes itself like the radar —
 // clicks inside a cross-origin frame never reach us, so it is time since opening.
 const LINK_IDLE_MS = 5 * 60 * 1000;
@@ -142,7 +142,7 @@ function applyCustomLink() {
   if (!customLink) return;
   btn.title = new URL(customLink).host;
   const src = new URL("/favicon.ico", customLink).href;
-  if (ico.getAttribute("src") === src) return;      // keep the 🔗 fallback if it already failed
+  if (ico.getAttribute("src") === src) return;      // keep the fallback if it already failed
   document.getElementById("link-fallback").classList.add("hidden");
   ico.classList.remove("hidden");
   ico.src = src;
@@ -200,6 +200,25 @@ document.getElementById("settings-overlay").addEventListener("click", (e) => {
   else armSettingsIdle();                              // any interaction keeps it open a while longer
 });
 
+// ---- upgrades --------------------------------------------------------------
+// A wall page stays open for months, so after a deploy it would keep running the old
+// frontend against the new backend. /api/health carries the build of the frontend on
+// disk: once it differs from the one this page booted with, reload — but never under
+// an open overlay (an earthquake first of all), and not out of an API fullscreen,
+// which a page cannot re-enter without a tap: there a chip asks for that tap.
+let bootBuild = "";
+function reloadPage() { location.reload(); }
+function checkBuild(build) {
+  if (!bootBuild) bootBuild = build || "";       // /api/config failed at boot: the first answer is the baseline
+  if (!build || build === bootBuild) return;
+  const busy = ["quake", "radar", "link", "settings", "sheet"]
+    .some((n) => !document.getElementById(n + "-overlay").classList.contains("hidden"));
+  if (busy) return;                              // asked again with the next health poll
+  if (!isFullscreen()) { reloadPage(); return; }
+  updateReady = true;
+  renderChips();
+}
+
 // ---- fullscreen ------------------------------------------------------------
 function isFullscreen() {
   return !!(document.fullscreenElement || document.webkitFullscreenElement);
@@ -235,14 +254,23 @@ document.getElementById("today").onclick = openRadar;   // only the today card: 
 document.getElementById("radar-close").onclick = closeRadar;
 document.getElementById("link-btn").onclick = openLink;
 document.getElementById("link-close").onclick = closeLink;
+document.getElementById("sheet-overlay").onclick = closeSheet;
 
 // ---- init ------------------------------------------------------------------
 async function init() {
   // The clock needs nothing from the backend: paint it before the first request,
   // so a slow or dead server never leaves a wall clock reading --:--.
   startClock();
-  minuteHooks.push(applyNightDim);
+  minuteHooks.push(applyNightDim, renderChips);      // "in 20 min" counts down between polls
+  minuteHooks.push(() => updateNewsAges());
+  minuteHooks.push(() => { if (lastAnime) renderAnime(lastAnime); });          // drop what has aired, mark what is on
+  minuteHooks.push((now) => { if (now.getMinutes() === 0) loadHourly(); });    // 今 moves on with the hour
   dayHooks.push(() => { if (lastHoliday) renderHoliday(lastHoliday); });   // "N days" is wrong from 00:00 until its own hourly poll
+  // Midnight moves the date on the today card; ask until the forecast under it has followed.
+  dayHooks.push(() => startColdStartRetry([{
+    has: () => !!(lastWeather && (lastWeather.weekly || [])[0] && lastWeather.weekly[0].date > jstDateISO()),
+    load: loadWeather,
+  }], 2 * 1000, "weather-day"));
   dayHooks.push(() => {
     // A new broadcast day: yesterday's line-up must not linger as "today's". The
     // backend refuses to serve it past midnight; drop ours too and re-ask on a
@@ -252,6 +280,9 @@ async function init() {
     startColdStartRetry([{ has: () => !!(lastAnime && lastAnime.length), load: loadAnime }],
                         5 * 1000, "anime-day");   // named: tonight's chain replaces last night's
   });
+  // Back from sleep or a hidden tab: whatever is on screen is from before.
+  wakeHooks.push(watchWS, pollQuake, pollHealth, loadRecentQuakes, applyNightDim);
+  wakeHooks.push(loadWeather, loadHourly, loadWarnings, loadRain, () => loadNews(), loadFx, loadHoliday, loadAnime);
   const [cfg, cityList, aiList] = await Promise.all([
     getJson("/api/config", {}),
     getJson("/api/cities", []),
@@ -263,12 +294,14 @@ async function init() {
   if (!aiSrc) aiSrc = cfg.aiSource || "cn";
   if (!minScale) minScale = cfg.minScale || 30;
   if (cfg.recentCount > 0) recentCount = cfg.recentCount;
+  bootBuild = cfg.build || "";
   defaultLink = validLink(cfg.customLink || "");
   applyCustomLink();
   cities = Array.isArray(cityList) ? cityList : [];
   aiSources = Array.isArray(aiList) ? aiList : [];
 
   applyI18n();
+  showCity();
   buildLangOptions();
   buildCityOptions();
   buildAiOptions();
@@ -277,6 +310,8 @@ async function init() {
   applyNightDim();
   loadWeather();
   loadHourly();
+  loadWarnings();
+  loadRain();
   loadNews();
   loadFx();
   loadAnime();
@@ -288,7 +323,9 @@ async function init() {
   connectWS();
 
   setInterval(loadWeather, 10 * 60 * 1000);
-  setInterval(loadHourly, 30 * 60 * 1000);   // matches the backend's 30-min hourly cache
+  setInterval(loadHourly, 10 * 60 * 1000);   // the backend cuts the strip per request; see also the hour hook above
+  setInterval(loadWarnings, 5 * 60 * 1000);  // a change is pushed over the WebSocket; this is the fallback
+  setInterval(loadRain, 5 * 60 * 1000);      // the nowcast is 5-minutely
   setInterval(loadNews, 5 * 60 * 1000);
   setInterval(loadFx, 60 * 60 * 1000);       // upstream rates only change ~daily
   setInterval(loadHoliday, 60 * 60 * 1000);   // hourly; re-count days across midnight
@@ -296,7 +333,6 @@ async function init() {
   setInterval(() => {
     if (!lastAnime || !lastAnime.length ||                            // still empty (Jikan outage) → retry soon
         (lastAnimeDay && jstDateISO() !== lastAnimeDay)) loadAnime(); // JST day rolled over → refetch
-    else renderAnime(lastAnime);                                      // drop what has aired since
   }, 10 * 60 * 1000);
   observeNewsLists();   // re-fit whenever a news list's height changes (weather render, orientation…)
   setInterval(pollQuake, 60 * 1000);            // WS delivers instantly; this is only the fallback (90s hold still caught)
@@ -305,9 +341,8 @@ async function init() {
   setInterval(loadRecentQuakes, 15 * 60 * 1000); // WS keeps the list live; 🗾 open + WS-reconnect also refresh it
   setInterval(watchWS, 5 * 1000);               // reconnect a half-open socket (see quake.js)
   startColdStartRetry([                         // until each panel has painted once (see core.js)
-    { has: () => !!lastWeather, load: loadWeather },
-    { has: () => !!lastHourly, load: loadHourly },
-    { has: () => !!(lastNews && ((lastNews.ai || []).length || (lastNews.japan || []).length)), load: loadNews },
+    ...cityPanels,
+    { has: () => !!(lastNews && (lastNews.japan || []).length), load: loadNews },     // the AI column has its own retry (aiPending)
     { has: () => !!lastFx, load: loadFx },
     { has: () => !!lastHoliday, load: loadHoliday },
     { has: () => !!(lastAnime && lastAnime.length), load: loadAnime },

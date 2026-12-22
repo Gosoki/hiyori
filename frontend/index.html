@@ -19,42 +19,42 @@
     <div id="alert-banner" class="hidden" lang="ja" role="alert"></div>
     <!-- Header -->
     <header id="topbar">
-      <div class="brand"><span id="city" title="Settings" role="button" tabindex="0">—</span></div>
+      <div class="brand">
+        <span id="city" title="Settings" role="button" tabindex="0">—</span>
+        <!-- 気象警報 for this city, rain within the hour, a pending upgrade (filled by weather.js) -->
+        <div id="chips" class="chips"></div>
+      </div>
       <div class="clock">
         <div id="time">--:--</div>
       </div>
       <div class="topbar-actions">
-        <button id="link-btn" class="hidden" aria-label="link"><img id="link-ico" alt="" /><span id="link-fallback" class="hidden">🔗</span></button>
-        <button id="quake-toggle" title="Earthquake" aria-label="earthquake">🗾</button>
+        <button id="link-btn" class="hidden" aria-label="link"><img id="link-ico" alt="" /><span id="link-fallback" class="hidden" data-icon="link"></span></button>
+        <button id="quake-toggle" title="Earthquake" aria-label="earthquake" data-icon="japan"></button>
       </div>
     </header>
 
-    <!-- Weather -->
-    <section id="weather" class="panel">
-      <div class="weather-body">
-        <div id="today" class="today" title="Rain radar"><div class="loading" data-i18n="noData">データ取得中…</div></div>
-        <div class="weather-right">
-          <div id="weekly" class="weekly"></div>
-          <div id="hourly" class="weather-hourly"></div>
-        </div>
-      </div>
+    <!-- Weather: three cards -->
+    <section id="weather">
+      <div id="today" class="card today" title="Rain radar"><div class="loading" data-i18n="noData">データ取得中…</div></div>
+      <div id="weekly" class="card weekly"></div>
+      <div id="hourly" class="card hourly"></div>
     </section>
 
     <!-- News -->
     <section id="news">
-      <div class="news-col">
+      <div class="card news-col">
         <h2 class="panel-title" data-i18n="newsAI">AI・テクノロジー</h2>
         <ul id="news-ai" class="news-list"></ul>
       </div>
-      <div class="news-col">
+      <div class="card news-col">
         <h2 class="panel-title" data-i18n="newsJapan">主要ニュース</h2>
         <ul id="news-japan" class="news-list"></ul>
       </div>
     </section>
 
-    <!-- Bottom row: left panel (為替 + 祝日, two stacked cells) + anime panel -->
+    <!-- Bottom row: left card (為替 + 祝日, two rows) + anime card -->
     <section id="bottombar">
-      <div class="info-panel">
+      <div class="card info-panel">
         <div class="info-cell">
           <span class="slot-title" data-i18n="fxTitle">為替</span>
           <div class="slot-body" id="fx-body"><span class="slot-dim">—</span></div>
@@ -64,7 +64,7 @@
           <div class="slot-body"><div id="holiday-line"></div></div>
         </div>
       </div>
-      <div class="info-panel anime-panel">
+      <div class="card anime-panel">
         <span class="slot-title" data-i18n="animeTitle">新番</span>
         <div class="slot-body" id="anime-body" lang="ja"><span class="slot-dim" data-i18n="comingSoon">準備中</span></div>
       </div>
@@ -82,7 +82,13 @@
           <span id="radar-time" class="radar-time">--:--</span>
           <span id="radar-kind" class="radar-kind"></span>
         </div>
-        <div class="radar-progress"><div id="radar-fill" class="radar-fill"></div><div id="radar-now" class="radar-now"></div></div>
+        <div id="radar-progress" class="radar-progress"><div id="radar-fill" class="radar-fill"></div><div id="radar-now" class="radar-now"></div></div>
+      </div>
+      <!-- 気象庁's rain classes, lower edge in mm/h (the tiles' own colours) -->
+      <div class="radar-legend">
+        <div class="radar-colors"><i class="r0"></i><i class="r1"></i><i class="r5"></i><i class="r10"></i><i class="r20"></i><i class="r30"></i><i class="r50"></i><i class="r80"></i></div>
+        <div class="radar-scale"><span>0</span><span>1</span><span>5</span><span>10</span><span>20</span><span>30</span><span>50</span><span>80</span></div>
+        <div class="radar-unit">mm/h</div>
       </div>
     </div>
     <div id="radar-status" class="radar-status hidden"></div>
@@ -102,21 +108,33 @@
     <div class="quake-panel">
       <div id="quake-banner" class="quake-banner">
         <span id="quake-title">地震情報</span>
+        <span id="quake-serial" class="quake-serial"></span>
         <span id="quake-sub" class="quake-sub"></span>
       </div>
       <div class="quake-panel-body">
-        <div class="quake-intensity">
+        <div class="quake-hero">
           <div id="quake-badge" class="intensity-badge">—</div>
-          <div class="intensity-caption" data-i18n="maxIntensity">最大震度</div>
+          <div class="quake-hero-text">
+            <div id="quake-caption" class="intensity-caption">最大震度</div>
+            <div class="q-place"><span id="q-epicenter">—</span><span id="q-estimated" class="q-tag hidden" data-i18n="estimated">推定</span></div>
+            <div id="q-forecast" class="q-forecast hidden"></div>
+          </div>
         </div>
+        <div id="q-arrival" class="q-arrival hidden">
+          <span id="q-arrival-label" class="q-arrival-label"></span>
+          <span class="q-arrival-count"><b id="q-arrival-sec"></b><span id="q-arrival-unit"></span></span>
+        </div>
+        <div id="q-tsunami" class="q-tsunami hidden"></div>
         <div class="quake-info">
-          <div class="qi-row"><span class="qi-key" data-i18n="epicenter">震源地</span><span id="q-epicenter" class="qi-val">—</span></div>
-          <div class="qi-row"><span class="qi-key" data-i18n="magnitude">マグニチュード</span><span id="q-mag" class="qi-val">—</span></div>
-          <div class="qi-row"><span class="qi-key" data-i18n="depth">深さ</span><span id="q-depth" class="qi-val">—</span></div>
-          <div class="qi-row"><span class="qi-key" data-i18n="origin">発生時刻</span><span id="q-origin" class="qi-val">—</span></div>
-          <div class="qi-row" id="q-tsunami-row"><span class="qi-key" data-i18n="tsunami">津波</span><span id="q-tsunami" class="qi-val">—</span></div>
+          <div><span class="qi-key" data-i18n="magnitude">規模</span><span id="q-mag" class="qi-val">—</span></div>
+          <div><span class="qi-key" data-i18n="depth">深さ</span><span id="q-depth" class="qi-val">—</span></div>
+          <div><span class="qi-key" data-i18n="origin">発生</span><span id="q-origin" class="qi-val">—</span></div>
         </div>
+        <div id="q-here" class="q-here hidden"><span id="q-here-name"></span><span id="q-here-badge" class="r-badge"></span></div>
         <div id="quake-regions" class="quake-regions"></div>
+      </div>
+      <div id="quake-foot" class="quake-foot hidden">
+        <div class="quake-bar"><i id="quake-bar"></i></div>
         <div id="quake-remaining" class="quake-remaining"></div>
       </div>
     </div>
@@ -124,25 +142,53 @@
     <div id="quake-recent" class="quake-recent hidden"></div>
     <div id="quake-rain" class="quake-rain hidden"></div>
     <button id="quake-close" class="quake-close" aria-label="close">✕</button>
+    <button id="quake-zoom" class="quake-close quake-zoom hidden" aria-label="zoom"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="z-in" d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><path class="z-out" d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg></button>
   </div>
 
   <!-- Settings overlay -->
   <div id="settings-overlay" class="hidden">
     <div class="settings-card">
       <h3 data-i18n="settings">設定</h3>
-      <label data-i18n="cityLabel">都市</label>
-      <div id="city-options" class="lang-options city-options"></div>
-      <label data-i18n="aiSourceLabel">AI ソース</label>
-      <div id="aisrc-options" class="lang-options city-options"></div>
-      <label data-i18n="language">言語</label>
-      <div id="lang-options" class="lang-options city-options"></div>
-      <label data-i18n="thresholdLabel">全画面 最小震度</label>
-      <div id="threshold-options" class="lang-options city-options"></div>
-      <label for="link-input" data-i18n="customLink">カスタムリンク</label>
-      <input id="link-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://…" />
-      <button id="night-btn" class="fs-btn"></button>
-      <button id="fullscreen-btn" class="fs-btn">全画面表示</button>
-      <button id="settings-close" data-i18n="close">閉じる</button>
+      <div class="set-group set-city">
+        <label data-i18n="cityLabel">都市</label>
+        <div id="city-options" class="options"></div>
+      </div>
+      <div class="set-group">
+        <label data-i18n="aiSourceLabel">AI ソース</label>
+        <div id="aisrc-options" class="options"></div>
+      </div>
+      <div class="set-group">
+        <label data-i18n="language">言語</label>
+        <div id="lang-options" class="options"></div>
+      </div>
+      <div class="set-group">
+        <label data-i18n="thresholdLabel">全画面 最小震度</label>
+        <div id="threshold-options" class="options"></div>
+      </div>
+      <div class="set-group set-wide">
+        <label for="link-input" data-i18n="customLink">カスタムリンク</label>
+        <input id="link-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://…" />
+      </div>
+      <div class="set-wide set-buttons">
+        <button id="night-btn" class="fs-btn"></button>
+        <button id="fullscreen-btn" class="fs-btn">全画面表示</button>
+        <button id="settings-close" data-i18n="close">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Detail sheet: a headline in full with its QR code, or the warnings in force -->
+  <div id="sheet-overlay" class="hidden">
+    <div class="sheet-card">
+      <div class="sheet-main">
+        <div id="sheet-title" class="sheet-title"></div>
+        <div id="sheet-body"></div>
+        <div id="sheet-meta" class="sheet-meta"></div>
+      </div>
+      <div id="sheet-qr-box" class="sheet-qr-box hidden">
+        <img id="sheet-qr" alt="" />
+        <div class="sheet-meta" data-i18n="qrHint">スマホで読み取り</div>
+      </div>
     </div>
   </div>
 
@@ -152,6 +198,7 @@
        (the only file whose top-level code runs). -->
   <script src="i18n.js"></script>
   <script src="core.js"></script>
+  <script src="icons.js"></script>
   <script src="map.js"></script>
   <script src="weather.js"></script>
   <script src="news.js"></script>

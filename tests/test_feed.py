@@ -7,9 +7,11 @@ happens.
 """
 import asyncio
 import logging
+import time
 
 import pytest
 
+import config
 import main
 from main import Feed, FeedHealth
 
@@ -152,6 +154,154 @@ def test_empty_is_failure_keeps_the_previous_headlines():
     assert run(f.get("k")) == ["headline"]
     state["empty"] = True
     assert run(f.get("k")) == ["headline"], "an empty response blanked the column"
+
+
+def test_a_refresh_in_flight_does_not_hold_up_readers():
+    """An upstream taking 14 s to answer must not make every tablet wait 14 s for a panel
+    whose last good data is right there."""
+    async def go():
+        calls, gate = [], asyncio.Event()
+
+        async def fetch(key):
+            calls.append(key)
+            if len(calls) > 1:
+                await gate.wait()
+            return [len(calls)]
+
+        f = Feed("t", ttl=60, fetch=fetch, cold_value=[])
+        assert await f.get("k") == [1]
+        f.cache["k"]["ts"] -= 100
+        refresh = asyncio.ensure_future(f.get("k"))
+        await asyncio.sleep(0)
+        assert await asyncio.wait_for(f.get("k"), 1) == [1]
+        assert len(calls) == 2, "the reader started a fetch of its own"
+        f.cache["k"]["ts"] -= 100                   # past 3 × ttl: the radar list of this morning, say
+        late = asyncio.ensure_future(f.get("k"))
+        await asyncio.sleep(0.01)
+        assert not late.done(), "hours-old data handed out while the new was on its way"
+        gate.set()
+        assert await refresh == await late == [2]
+        assert len(calls) == 2
+    run(go())
+
+
+def test_age_is_that_of_the_data_not_of_the_last_attempt():
+    state = {"fail": False}
+
+    async def fetch(key):
+        if state["fail"]:
+            raise RuntimeError("down")
+        return []
+
+    f = Feed("t", ttl=-1, fetch=fetch, cold_value=None)
+    assert f.age("k") is None
+    run(f.get("k"))
+    f.cache["k"]["ts"] -= 500
+    state["fail"] = True
+    run(f.get("k"))
+    assert 500 <= f.age("k") < 510
+
+
+# --------------------------------------------------------------------------
+# Keys in use
+# --------------------------------------------------------------------------
+def test_every_key_a_tablet_uses_is_kept_warm():
+    """Only the default city used to be: the first tablet to wake up in the morning on any
+    other one was the one that waited out the fetch."""
+    calls = []
+
+    async def fetch(cfg):
+        calls.append(cfg)
+        if cfg == "broken":
+            raise RuntimeError("down")
+        return [cfg]
+
+    def warmed():
+        calls.clear()
+        run(f.keep_warm("default", "default"))
+        return list(calls)
+
+    f = Feed("t", ttl=-1, fetch=fetch, cold_value=[])
+    run(f.get("once", "once"))                       # not a tablet's request
+    assert warmed() == ["default"]
+    for key in ("broken", "sapporo", "default"):
+        run(f.ask(key, key))
+    f.fail_ts.clear()
+    assert warmed() == ["default", "broken", "sapporo"], "each once, one failure not stopping the rest"
+    f.asked["sapporo"] = (time.time() - main.WARM_FOR - 1, ("sapporo",))
+    f.fail_ts.clear()
+    assert warmed() == ["default", "broken"], "still polling for a tablet that is gone"
+    assert "sapporo" not in f.asked
+    assert "sapporo" not in f.cache, "days later one failed fetch would serve this as today's"
+    f.asked["default"] = (time.time() - main.WARM_FOR - 1, ("default",))
+    warmed()
+    assert "default" in f.cache
+
+
+def test_todays_forecast_is_not_fresh_after_midnight(monkeypatch):
+    clock = {"t": main.datetime.datetime(2026, 12, 31, 23, 58, tzinfo=main.JST).timestamp()}
+    monkeypatch.setattr(main.time, "time", lambda: clock["t"])
+    for daily, fetches in ((True, 2), (False, 1)):
+        clock["t"], calls = main.datetime.datetime(2026, 12, 31, 23, 58, tzinfo=main.JST).timestamp(), []
+
+        async def fetch(key):
+            calls.append(key)
+            return [len(calls)]
+        f = Feed("t", ttl=600, fetch=fetch, cold_value=[], daily=daily)
+        run(f.get("k"))
+        clock["t"] += 60
+        run(f.get("k"))
+        assert len(calls) == 1
+        clock["t"] += 90                            # 00:00:30
+        run(f.get("k"))
+        assert len(calls) == fetches
+    assert main.weather_feed.daily
+
+
+def test_a_tablets_every_poll_gets_a_new_nowcast():
+    """The tablets ask every 5 minutes and nothing else does: a TTL of exactly that long
+    answered every second poll from the cache."""
+    assert main.rain_feed.ttl < config.RAIN_SOON_REFRESH
+
+
+# --------------------------------------------------------------------------
+# Slow loops
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("loop,fetcher,key,refresh", [
+    (main.fx_loop, "fetch_fx", "fx", config.FX_REFRESH),
+    (main.holiday_loop, "fetch_holidays", "holiday", config.HOLIDAY_REFRESH),
+    (main.anime_loop, "fetch_anime", "anime", None),             # sleeps to the next 6-h boundary
+])
+def test_a_failed_daily_feed_is_retried_soon(monkeypatch, loop, fetcher, key, refresh):
+    """The server can boot before the router has its uplink; waiting for the next refresh
+    then left the panel empty for half a day."""
+    class Stop(Exception):
+        pass
+
+    good, sleeps = {"rate": 1}, []
+    answers = [OSError("no route"), good, OSError("down"), None]
+
+    async def fetch(*a):
+        answer = answers[len(sleeps)]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == len(answers):
+            raise Stop
+    for k in (key, "anime_day"):
+        monkeypatch.setitem(main.latest, k, None)
+    monkeypatch.setattr(main, fetcher, fetch)
+    monkeypatch.setattr(main.asyncio, "sleep", sleep)
+    with pytest.raises(Stop):
+        run(loop())
+    cold, ok, failed, empty = sleeps
+    assert cold == 60
+    assert ok == refresh if refresh else 60 <= ok <= config.ANIME_REFRESH
+    assert failed == empty == main.RETRY_SOON
+    assert main.latest[key] is good, "a failure dropped the last good data"
 
 
 # --------------------------------------------------------------------------

@@ -218,6 +218,32 @@ def test_a_real_tsunami_warning_is_kept_and_flagged_for_the_banner(monkeypatch):
     assert plain[0]["title"] == out[0]["title"] and plain[0]["banner"] is False
 
 
+def test_a_warning_is_not_pushed_out_by_the_posts_that_follow_it(monkeypatch):
+    """2025-12-08, M7.6 off 青森: within half an hour NERV had posted more 津波観測 than
+    there are rows, and the 津波警報 itself — in force for three hours — was gone."""
+    import asyncio
+    import feedparser
+    import config
+    post = """<item><title>UN_NERV: “【{0} 2025年12月{1}日 {2}時{3}分】…”</title>
+<description>&lt;p&gt;【{0} 2025年12月{1}日 {2}時{3}分】 {4}&lt;/p&gt;</description>
+<pubDate>Mon, 08 Dec 2025 {5}:{3} +0000</pubDate></item>"""
+    posts = [("津波観測", 9, 0, f"{m}", f"八戸港で{c}cmの津波を観測しました。", "15") for m, c in ((52, 60), (48, 50), (43, 40), (39, 20))]
+    posts += [("津波警報", 8, 23, "23", "津波警報を発表しました。ただちに避難してください。", "14"),
+              ("噴火に関する火山観測報", 8, 22, "10", "諏訪之瀬島で噴火が発生しました。", "13")]
+    rss = '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>NERV</title>' \
+        + "".join(post.format(*p) for p in posts) + "</channel></rss>"
+    parsed = feedparser.parse(rss)
+
+    async def fake_parse(client, url):
+        return parsed
+    monkeypatch.setattr(N, "_parse_feed", fake_parse)
+    out = asyncio.run(N.fetch_alerts("u", config.ALERT_KEYWORDS, 3, banner_keywords=config.ALERT_BANNER_KEYWORDS))
+    assert [(a["title"][:6], a["banner"]) for a in out] == [("【津波観測】", False), ("【津波観測】", False), ("【津波警報】", True)]
+    assert "60cm" in out[0]["title"], "newest first"
+    everything = asyncio.run(N.fetch_alerts("u", config.ALERT_KEYWORDS, 20))
+    assert not any("火山観測報" in a["title"] for a in everything), "a routine volcano report is not an alert"
+
+
 def test_only_the_eew_warning_post_is_pinned(monkeypatch):
     """Real NERV posts from the 2026-11-08 01:04 愛知 quake (最大震度5強): its 予報
     bulletins are routine and must not pin a red row; the 警報 post must."""

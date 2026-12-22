@@ -1,0 +1,226 @@
+[
+ {
+  "controlDatetime": "2026-12-07T21:39:50Z",
+  "reportDatetime": "2026-12-08T06:39:00+09:00",
+  "infoType": "発表",
+  "publishingOffice": "京都地方気象台",
+  "headlineText": "注意報を解除します。",
+  "warning": {
+   "class10Items": [
+    {
+     "areaCode": "260010",
+     "kinds": [
+      {
+       "code": "10",
+       "status": "解除"
+      }
+     ]
+    },
+    {
+     "areaCode": "260020",
+     "kinds": [
+      {
+       "code": "10",
+       "status": "解除"
+      }
+     ]
+    }
+   ],
+   "class20Items": [
+    {
+     "areaCode": "2610000",
+     "kinds": [
+      {
+       "code": "10",
+       "status": "解除"
+      }
+     ]
+    }
+   ]
+  },
+  "dataTypeCode": "VPWW55"
+ },
+ {
+  "controlDatetime": "2026-12-07T21:39:50Z",
+  "reportDatetime": "2026-12-08T06:39:00+09:00",
+  "infoType": "発表",
+  "publishingOffice": "京都地方気象台",
+  "headlineText": "注意報を解除します。",
+  "warning": {
+   "class10Items": [
+    {
+     "areaCode": "260010",
+     "kinds": [
+      {
+       "code": "29",
+       "status": "解除"
+      }
+     ]
+    },
+    {
+     "areaCode": "260020",
+     "kinds": [
+      {
+       "code": "29",
+       "status": "解除"
+      }
+     ]
+    }
+   ],
+   "class20Items": [
+    {
+     "areaCode": "2610000",
+     "kinds": [
+      {
+       "code": "29",
+       "status": "解除"
+      }
+     ]
+    }
+   ]
+  },
+  "dataTypeCode": "VPWW56"
+ },
+ {
+  "controlDatetime": "2026-12-20T12:20:09Z",
+  "reportDatetime": "2026-12-20T21:20:00+09:00",
+  "infoType": "発表",
+  "publishingOffice": "京都地方気象台",
+  "headlineText": "注意報を解除します。",
+  "warning": {
+   "class10Items": [
+    {
+     "areaCode": "260010",
+     "kinds": [
+      {
+       "status": "発表警報・注意報はなし"
+      }
+     ]
+    },
+    {
+     "areaCode": "260020",
+     "kinds": [
+      {
+       "code": "15",
+       "status": "解除"
+      }
+     ]
+    }
+   ],
+   "class20Items": [
+    {
+     "areaCode": "2610000",
+     "kinds": [
+      {
+       "status": "発表警報・注意報はなし"
+      }
+     ]
+    }
+   ]
+  },
+  "dataTypeCode": "VPWW58"
+ },
+ {
+  "controlDatetime": "2026-12-20T19:10:21Z",
+  "reportDatetime": "2026-12-21T04:10:00+09:00",
+  "infoType": "発表",
+  "publishingOffice": "京都地方気象台",
+  "headlineText": "注意報を解除します。",
+  "warning": {
+   "class10Items": [
+    {
+     "areaCode": "260010",
+     "kinds": [
+      {
+       "status": "発表警報・注意報はなし"
+      }
+     ]
+    },
+    {
+     "areaCode": "260020",
+     "kinds": [
+      {
+       "code": "16",
+       "status": "解除"
+      }
+     ]
+    }
+   ],
+   "class20Items": [
+    {
+     "areaCode": "2610000",
+     "kinds": [
+      {
+       "status": "発表警報・注意報はなし"
+      }
+     ]
+    }
+   ]
+  },
+  "dataTypeCode": "VPWW59"
+ },
+ {
+  "controlDatetime": "2026-12-22T11:07:40Z",
+  "reportDatetime": "2026-12-22T20:07:00+09:00",
+  "infoType": "発表",
+  "publishingOffice": "京都地方気象台",
+  "headlineText": "京都府では、濃霧による視程障害に注意してください。",
+  "warning": {
+   "class10Items": [
+    {
+     "areaCode": "260010",
+     "kinds": [
+      {
+       "code": "20",
+       "status": "発表"
+      }
+     ]
+    },
+    {
+     "areaCode": "260020",
+     "kinds": [
+      {
+       "code": "20",
+       "status": "発表"
+      }
+     ]
+    }
+   ],
+   "class20Items": [
+    {
+     "areaCode": "2610000",
+     "kinds": [
+      {
+       "status": "発表警報・注意報はなし"
+      }
+     ]
+    },
+    {
+     "areaCode": "2620100",
+     "kinds": [
+      {
+       "code": "20",
+       "status": "発表",
+       "properties": [
+        {
+         "type": "濃霧危険度",
+         "significancyPart": {
+          "locals": [
+           {
+            "code": "20"
+           }
+          ]
+         }
+        },
+        {
+         "type": "濃霧"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "dataTypeCode": "VPWW61"
+ }
+]

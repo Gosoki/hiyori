@@ -31,7 +31,11 @@ let lastHoliday = null;
 async function loadHoliday() {
   try {
     const list = await (await fetch("/api/holiday")).json();
-    if (Array.isArray(list) && list.length) { lastHoliday = list; renderHoliday(list); }   // keep last-good on empty
+    if (!Array.isArray(list) || !list.length) return;          // keep last-good on empty
+    const changed = JSON.stringify(list) !== JSON.stringify(lastHoliday);
+    lastHoliday = list;
+    renderHoliday(list);
+    if (changed && lastWeather) renderWeather(lastWeather);    // the weekly strip marks holidays
   } catch (_) { /* keep last */ }
 }
 
@@ -84,15 +88,23 @@ function renderAnime(list) {
   // 00:00–29:59, and its 00:00–05:59 shows already aired last night as 24:00+ —
   // left in, they filled all 9 cells until noon and tonight's never showed.
   const now = jstMinutes() - ANIME_ON_AIR_MIN;
-  items = items.filter((a) => {
-    const [h, m] = String(a.time).split(":").map(Number);
-    return !(h * 60 + m < now);                 // unparsable time: keep it
-  });
-  if (!items.length) { body.innerHTML = `<span class="slot-dim">${t("comingSoon")}</span>`; return; }
+  const minutes = (a) => { const [h, m] = String(a.time).split(":").map(Number); return h * 60 + m; };
+  const any = items.length > 0;
+  items = items.filter((a) => !(minutes(a) < now));          // unparsable time: keep it
+  // "all aired" and "no schedule yet" are not the same thing
+  if (!items.length) { paintAnime(body, `<span class="slot-dim">${t(any ? "animeDone" : "comingSoon")}</span>`); return; }
   const shown = items.slice(0, 9);              // fixed 3-column grid, chronological (backend already sorted)
   const rows = Math.ceil(shown.length / 3);     // ≤3 rows; fewer rows → more lines/cell
   body.style.setProperty("--a-lines", rows <= 1 ? 3 : rows === 2 ? 2 : 1);
-  body.innerHTML = shown
-    .map((a) => `<div class="a-cell"><span class="a-t">${escapeHtml(a.time)}</span> ${escapeHtml(a.title)}</div>`)
-    .join("");
+  const onAir = (a) => minutes(a) <= now + ANIME_ON_AIR_MIN;
+  paintAnime(body, shown
+    .map((a) => `<div class="a-cell${onAir(a) ? " on-air" : ""}"><span class="a-t">${escapeHtml(a.time)}</span> ${escapeHtml(a.title)}</div>`)
+    .join(""));
+}
+
+let animeHtml = null;      // renderAnime runs every minute; most minutes change nothing
+function paintAnime(body, html) {
+  if (html === animeHtml) return;
+  animeHtml = html;
+  body.innerHTML = html;
 }

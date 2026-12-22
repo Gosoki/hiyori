@@ -68,6 +68,28 @@ def test_a_pinned_alert_leaves_after_alert_max_age():
     main.latest["alerts"] = None
 
 
+def test_a_failed_alert_poll_is_retried_quickly_but_not_forever(monkeypatch):
+    class Stop(Exception):
+        pass
+    answers, sleeps = [None, OSError(), OSError(), OSError(), OSError(), OSError(), None], []
+
+    async def fetch(*a, **kw):
+        if isinstance(answers[len(sleeps)], Exception):
+            raise answers[len(sleeps)]
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == len(answers):
+            raise Stop
+    monkeypatch.setitem(main.HEALTH, "alerts", main.FeedHealth("alerts"))
+    monkeypatch.setattr(main, "fetch_alerts", fetch)
+    monkeypatch.setattr(main.asyncio, "sleep", sleep)
+    with pytest.raises(Stop):
+        run(main.alert_loop())
+    normal = main.config.ALERT_REFRESH
+    assert sleeps == [normal, 10, 10, 10, normal, normal, normal]
+
+
 def test_new_alert_is_stored_and_pushed(monkeypatch, sent):
     async def fetch(*a, **kw):
         return [_alert("【津波警報】…")]
@@ -175,7 +197,7 @@ def test_on_earthquake_returns_without_waiting_for_a_wedged_tablet():
     run(main.on_earthquake({"kind": "eew"}))
     assert time.time() - start < 0.5
     msg = main.outbox.get_nowait()
-    assert msg == {"type": "earthquake", "event": {"kind": "eew"}}
+    assert msg["type"] == "earthquake" and msg["event"]["kind"] == "eew"
     main.clients.clear()
 
 

@@ -10,6 +10,7 @@ let locale = "ja-JP";
 let lastWeather = null;
 let lastNews = null;
 let lastHourly = null;
+let lastWarnings = [];   // 気象警報・注意報 in force for this city, most severe first
 let cityId = localStorage.getItem("city") || null;
 let cities = [];
 let aiSrc = localStorage.getItem("aiSrc") || null;
@@ -40,6 +41,7 @@ function applyI18n() {
   if (lastWeather) renderWeather(lastWeather);
   if (lastHourly) renderHourly(lastHourly);
   if (lastNews) renderNews(lastNews);
+  renderChips();
   if (lastHoliday) renderHoliday(lastHoliday);
   renderAnime(lastAnime || []);   // re-render so the 準備中 placeholder switches language too
   updateFullscreenBtn();
@@ -74,6 +76,14 @@ function buildClockFormatters() {
 // they are recomputed when the calendar turns, not when their own poll happens to
 // fire). Registered by app.js; core.js stays free of panel knowledge.
 const minuteHooks = [], dayHooks = [];
+// …and once whenever the page comes back: shown again after being hidden, or the
+// machine slept (a tick finds minutes gone). Timers do not run meanwhile, so
+// everything on screen may be hours old and the next poll most of an hour away.
+const wakeHooks = [];
+const WAKE_GAP_MS = 90 * 1000;
+function runWakeHooks() {
+  wakeHooks.forEach((fn) => { try { fn(); } catch (_) { /* a panel's problem, not the clock's */ } });
+}
 
 function startClock() {
   const timeEl = document.getElementById("time");
@@ -105,7 +115,19 @@ function startClock() {
     setTimeout(alignedTick, 60000 - (Date.now() % 60000) + 50);
   };
   setTimeout(alignedTick, 60000 - (Date.now() % 60000) + 50);
-  setInterval(tick, 15000);
+  let lastBeat = Date.now();
+  setInterval(() => {
+    tick();
+    const now = Date.now(), slept = now - lastBeat > WAKE_GAP_MS;
+    lastBeat = now;
+    if (slept && !document.hidden) runWakeHooks();      // hidden pages tick slowly by design
+  }, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    lastBeat = Date.now();
+    tick();
+    runWakeHooks();
+  });
 }
 
 // ---- cold-start retry ------------------------------------------------------
@@ -167,6 +189,16 @@ function weekdayInfo(dateStr, fallbackWd, fallbackMd) {
     md: `${m}/${d}`,
     dow: dt.getDay(),
   };
+}
+
+// "3分前": how old a unix time is, in the coarsest unit that is not zero.
+function agoText(ts, now = Date.now()) {
+  const min = Math.floor((now / 1000 - Number(ts)) / 60);
+  if (!Number.isFinite(min) || !Number(ts)) return "";
+  if (min < 1) return t("agoNow");
+  if (min < 60) return t("agoMin").replace("{n}", min);
+  if (min < 24 * 60) return t("agoHour").replace("{n}", Math.floor(min / 60));
+  return t("agoDay").replace("{n}", Math.floor(min / 1440));
 }
 
 function escapeHtml(s) {

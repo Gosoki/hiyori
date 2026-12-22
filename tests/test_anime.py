@@ -124,27 +124,18 @@ def test_every_emitted_time_is_well_formed(monkeypatch):
         assert 0 <= int(hh) <= 29 and 0 <= int(mm) <= 59
 
 
-def test_anilist_is_primary(monkeypatch):
-    """AniList's per-episode times; same 24h+ window and row shape as Jikan's."""
-    now = A.datetime.datetime.now(A.JST)
-    start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-
-    def ep(at, mid, native, country="JP", adult=False):
-        return {"airingAt": start + at, "media": {"id": mid, "isAdult": adult,
-                "countryOfOrigin": country, "title": {"native": native, "romaji": "x"}}}
-
+def _anilist(monkeypatch, start, episodes):
+    """AniList answering `episodes` = [(seconds after `start`, media id, title, extra)];
+    Jikan must not be asked."""
     class Resp:
         def raise_for_status(self):
             pass
 
         def json(self):
             return {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "airingSchedules": [
-                ep(21 * 3600, 1, "今夜"),
-                ep(21 * 3600 + 1800, 1, "今夜"),              # double episode → one row
-                ep(22 * 3600, 2, "大夏守墓人", country="CN"),
-                ep(23 * 3600, 3, "adult", adult=True),
-                ep(26 * 3600 + 1800, 4, "深夜"),              # 02:30 tomorrow
-            ]}}}
+                {"airingAt": start + at, "media": {"id": mid, "isAdult": False, "countryOfOrigin": "JP",
+                                                   "title": {"native": native, "romaji": "x"}, **extra}}
+                for at, mid, native, extra in episodes]}}}
 
     class Client:
         headers = {}
@@ -162,5 +153,41 @@ def test_anilist_is_primary(monkeypatch):
             return Resp()
 
     monkeypatch.setattr(A.httpx, "AsyncClient", lambda *a, **kw: Client())
+
+
+def _midnight(now):
+    return int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
+def test_anilist_is_primary(monkeypatch):
+    """AniList's per-episode times; same 24h+ window and row shape as Jikan's."""
+    _anilist(monkeypatch, _midnight(A.datetime.datetime.now(A.JST)), [
+        (21 * 3600, 1, "今夜", {}),
+        (21 * 3600 + 1800, 1, "今夜", {}),               # double episode → one row
+        (22 * 3600, 2, "大夏守墓人", {"countryOfOrigin": "CN"}),
+        (23 * 3600, 3, "adult", {"isAdult": True}),
+        (26 * 3600 + 1800, 4, "深夜", {}),               # 02:30 tomorrow
+    ])
     rows = asyncio.run(A.fetch_anime(24))
     assert rows == [{"time": "21:00", "title": "今夜"}, {"time": "26:30", "title": "深夜"}]
+
+
+@pytest.mark.parametrize("day", ["2026-12-23", "2026-12-31", "2026-02-28"])    # tomorrow: also next year, next month
+def test_a_double_episode_across_midnight_is_one_row(monkeypatch, day):
+    now = A.datetime.datetime.fromisoformat(f"{day}T20:00:00").replace(tzinfo=A.JST)
+    _anilist(monkeypatch, _midnight(now), [(23 * 3600 + 1800, 1, "一挙", {}), (24 * 3600, 1, "一挙", {})])
+    rows = asyncio.run(A._anilist(A.httpx.AsyncClient(), now))
+    assert [(r["time"], r["title"]) for r in rows] == [("23:30", "一挙")]
+
+
+@pytest.mark.parametrize("day", ["2026-12-23", "2026-12-31", "2026-02-28"])
+def test_a_daily_show_just_after_midnight_airs_twice_in_one_broadcast_day(monkeypatch, day):
+    """00:05 this morning and 00:05 tonight are two broadcasts. Collapsed into one by
+    media id, tonight's vanished — the one still ahead when the evening list is read."""
+    now = A.datetime.datetime.fromisoformat(f"{day}T20:00:00").replace(tzinfo=A.JST)
+    _anilist(monkeypatch, _midnight(now), [
+        (5 * 60, 1, "毎日", {}), (24 * 3600 + 5 * 60, 1, "毎日", {}),
+        (25 * 3600, 2, "一挙", {}), (25 * 3600 + 1800, 2, "一挙", {}),        # double episode late tonight
+    ])
+    rows = asyncio.run(A._anilist(A.httpx.AsyncClient(), now))
+    assert [(r["time"], r["title"]) for r in rows] == [("00:05", "毎日"), ("24:05", "毎日"), ("25:00", "一挙")]

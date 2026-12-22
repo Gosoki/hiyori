@@ -10,10 +10,12 @@
 const radarOverlay = document.getElementById("radar-overlay");
 const RADAR_FRAME_MS = 700;            // per frame
 const RADAR_HOLD_MS = 2000;            // the last frame stays this long before the loop restarts
+const RADAR_SEEK_MS = 8000;            // …and so does a frame picked on the time bar
 const RADAR_IDLE_MS = 5 * 60 * 1000;   // a wall tablet must find its own way back to the dashboard
 const RADAR_VIEW_STEP = 64;            // image sizes the backend makes: multiples of this…
 const RADAR_VIEW_MAX = 2048;           // …up to this, either side (radar.VIEW_STEP / VIEW_MAX)
 const RADAR_RETRY_MS = 3000;           // one delayed retry for an image that failed to load
+const RADAR_WAIT_MS = 200;             // how often the loop looks whether the next image has arrived
 const RADAR_LAYER = /^(nowc|rasrf)\/(none|immed)\/\d{14}\/\d{14}$/;   // a frame's `layer`
 const RADAR_STALE_MS = 20 * 60 * 1000; // newest observation older than this → the list stopped updating upstream
 let radarData = null;                  // validated /api/radar/frames response while open
@@ -32,11 +34,11 @@ function radarClock(iso) {
 
 // The backend stitches the tiles: one dark base image and one rain image per frame,
 // each the viewport's size rounded up to RADAR_VIEW_STEP with the city at its centre.
-// All requested now, so the loop never waits on the network mid-play; centring the
-// images on the viewport puts the city at its centre.
+// All requested now, ahead of the loop, which waits at a frame whose image is still on
+// its way; centring the images on the viewport puts the city at its centre.
 function buildRadar() {
   const map = document.getElementById("radar-map");
-  map.textContent = "";
+  clearRadarMap();
   radarLayers = [];
   const W = window.innerWidth, H = window.innerHeight;
   radarBuiltFor = W + "x" + H;
@@ -64,9 +66,9 @@ function buildRadar() {
       }, RADAR_RETRY_MS);
     };
     img.onload = () => {
-      if (!img.dataset.failed) return;
       img.style.visibility = "";
       delete img.dataset.failed;
+      img.dataset.loaded = "1";
       if (radarLayers[radarIdx] === img) showRadarFrame(radarIdx);
     };
     img.src = src;
@@ -89,22 +91,25 @@ function showRadarFrame(i) {
   const f = radarData.frames[i], last = radarLayers.length - 1;
   document.getElementById("radar-time").textContent = radarClock(f.time);
   const kind = document.getElementById("radar-kind");
-  const missing = !!radarLayers[i].dataset.failed;
-  kind.textContent = missing ? t("noDataError") : t(f.kind === "obs" ? "radarObs" : "radarFcst");
-  kind.classList.toggle("fcst", !missing && f.kind !== "obs");
-  kind.classList.toggle("err", missing);
+  const { failed: missing, loaded } = radarLayers[i].dataset;     // an empty map must not read as a dry sky
+  kind.textContent = t(missing ? "noDataError" : !loaded ? "noData" : f.kind === "obs" ? "radarObs" : "radarFcst");
+  kind.classList.toggle("fcst", !missing && !!loaded && f.kind !== "obs");
+  kind.classList.toggle("err", !!missing);
   document.getElementById("radar-fill").style.width = (last ? i / last * 100 : 100) + "%";
 }
 
 // The one timer chain: every open/close/step clears it before re-arming, so it
 // can never run twice.
-function scheduleRadarStep() {
+function scheduleRadarStep(ms) {
   clearTimeout(radarTimer);
   const last = radarLayers.length - 1;
-  radarTimer = last > 0 ? setTimeout(radarStep, radarIdx === last ? RADAR_HOLD_MS : RADAR_FRAME_MS) : null;
+  radarTimer = last > 0 ? setTimeout(radarStep, ms || (radarIdx === last ? RADAR_HOLD_MS : RADAR_FRAME_MS)) : null;
 }
 function radarStep() {
-  showRadarFrame((radarIdx + 1) % radarLayers.length);
+  const next = (radarIdx + 1) % radarLayers.length;
+  const { failed, loaded } = radarLayers[next].dataset;
+  if (!failed && !loaded) { scheduleRadarStep(RADAR_WAIT_MS); return; }
+  showRadarFrame(next);
   scheduleRadarStep();
 }
 
@@ -126,12 +131,21 @@ function alignRadarClose() {
   btn.style.right = Math.max(0, window.innerWidth - (tb.left + tb.width / 2) - r) + "px";
 }
 
-// Stop everything and drop every tile <img>: a closed radar holds no timers and no images.
+// An <img> taken out of the page still finishes its download, and a dozen of them hold
+// every connection the browser allows this host: measured with a slow 気象庁, the next
+// /api request waited 2–12 s. Without its src the download is cancelled.
+function clearRadarMap() {
+  const map = document.getElementById("radar-map");
+  map.querySelectorAll("img").forEach((img) => img.removeAttribute("src"));
+  map.textContent = "";
+}
+
+// Stop everything and drop every <img>: a closed radar holds no timers and no images.
 function resetRadar() {
   radarSeq++;
   clearTimeout(radarTimer); clearTimeout(radarIdleTimer); clearTimeout(radarResizeTimer);
   radarTimer = radarIdleTimer = radarResizeTimer = null;
-  document.getElementById("radar-map").textContent = "";
+  clearRadarMap();
   document.getElementById("radar-stale").classList.add("hidden");
   radarLayers = []; radarData = null; radarIdx = 0; radarBuiltFor = "";
 }
@@ -165,6 +179,23 @@ async function openRadar() {
   showRadarFrame(0);
   scheduleRadarStep();
 }
+
+// Drag or tap the time bar to look at one moment; the loop goes on after a while.
+const radarBar = document.getElementById("radar-progress");
+function seekRadar(e) {
+  if (!radarLayers.length) return;
+  const r = radarBar.getBoundingClientRect(), last = radarLayers.length - 1;
+  const i = Math.round(Math.min(1, Math.max(0, (e.clientX - r.left) / (r.width || 1))) * last);
+  if (i !== radarIdx) showRadarFrame(i);
+  scheduleRadarStep(RADAR_SEEK_MS);
+  clearTimeout(radarIdleTimer);
+  radarIdleTimer = setTimeout(closeRadar, RADAR_IDLE_MS);
+}
+radarBar.addEventListener("pointerdown", (e) => {
+  if (radarBar.setPointerCapture) radarBar.setPointerCapture(e.pointerId);   // a finger wanders off a thin bar
+  seekRadar(e);
+});
+radarBar.addEventListener("pointermove", (e) => { if (e.buttons) seekRadar(e); });
 
 function closeRadar() {
   resetRadar();

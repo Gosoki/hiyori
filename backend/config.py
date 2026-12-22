@@ -9,19 +9,22 @@ Restart the backend after editing.
 # codes from https://www.jma.go.jp/bosai/common/const/area.json . lat/lon feed
 # the met.no hourly forecast. Each device picks a city in Settings (tap the city
 # name in the top-left). Add a city by appending a row (id must be unique).
+# city_code (optional) is the municipality in area.json's class20s: 気象警報・注意報
+# are looked up by it, or by the whole class10 sub-region without it. Cities JMA
+# splits (横浜, 仙台, 神戸, 広島) name the part their lat/lon is in.
 CITIES = [
-    {"id": "tokyo",     "city_name": "東京",   "area_code": "130000", "class10_code": "130010", "lat": 35.69, "lon": 139.69},
-    {"id": "osaka",     "city_name": "大阪",   "area_code": "270000", "class10_code": "270000", "lat": 34.69, "lon": 135.50},
-    {"id": "nagoya",    "city_name": "名古屋", "area_code": "230000", "class10_code": "230010", "lat": 35.18, "lon": 136.91},
-    {"id": "yokohama",  "city_name": "横浜",   "area_code": "140000", "class10_code": "140010", "lat": 35.44, "lon": 139.64},
-    {"id": "kyoto",     "city_name": "京都",   "area_code": "260000", "class10_code": "260010", "lat": 35.01, "lon": 135.77},
-    {"id": "kobe",      "city_name": "神戸",   "area_code": "280000", "class10_code": "280010", "lat": 34.69, "lon": 135.20},
-    {"id": "sapporo",   "city_name": "札幌",   "area_code": "016000", "class10_code": "016010", "lat": 43.06, "lon": 141.35},
-    {"id": "sendai",    "city_name": "仙台",   "area_code": "040000", "class10_code": "040010", "lat": 38.27, "lon": 140.87},
-    {"id": "hiroshima", "city_name": "広島",   "area_code": "340000", "class10_code": "340010", "lat": 34.39, "lon": 132.46},
-    {"id": "fukuoka",   "city_name": "福岡",   "area_code": "400000", "class10_code": "400010", "lat": 33.59, "lon": 130.40},
-    {"id": "kanazawa",  "city_name": "金沢",   "area_code": "170000", "class10_code": "170010", "lat": 36.56, "lon": 136.66},
-    {"id": "naha",      "city_name": "那覇",   "area_code": "471000", "class10_code": "471010", "lat": 26.21, "lon": 127.68},
+    {"id": "tokyo",     "city_name": "東京",   "area_code": "130000", "class10_code": "130010", "city_code": "1310400", "lat": 35.69, "lon": 139.69},
+    {"id": "osaka",     "city_name": "大阪",   "area_code": "270000", "class10_code": "270000", "city_code": "2710000", "lat": 34.69, "lon": 135.50},
+    {"id": "nagoya",    "city_name": "名古屋", "area_code": "230000", "class10_code": "230010", "city_code": "2310000", "lat": 35.18, "lon": 136.91},
+    {"id": "yokohama",  "city_name": "横浜",   "area_code": "140000", "class10_code": "140010", "city_code": "1410012", "lat": 35.44, "lon": 139.64},
+    {"id": "kyoto",     "city_name": "京都",   "area_code": "260000", "class10_code": "260010", "city_code": "2610000", "lat": 35.01, "lon": 135.77},
+    {"id": "kobe",      "city_name": "神戸",   "area_code": "280000", "class10_code": "280010", "city_code": "2811000", "lat": 34.69, "lon": 135.20},
+    {"id": "sapporo",   "city_name": "札幌",   "area_code": "016000", "class10_code": "016010", "city_code": "0110000", "lat": 43.06, "lon": 141.35},
+    {"id": "sendai",    "city_name": "仙台",   "area_code": "040000", "class10_code": "040010", "city_code": "0410001", "lat": 38.27, "lon": 140.87},
+    {"id": "hiroshima", "city_name": "広島",   "area_code": "340000", "class10_code": "340010", "city_code": "3410100", "lat": 34.39, "lon": 132.46},
+    {"id": "fukuoka",   "city_name": "福岡",   "area_code": "400000", "class10_code": "400010", "city_code": "4013000", "lat": 33.59, "lon": 130.40},
+    {"id": "kanazawa",  "city_name": "金沢",   "area_code": "170000", "class10_code": "170010", "city_code": "1720100", "lat": 36.56, "lon": 136.66},
+    {"id": "naha",      "city_name": "那覇",   "area_code": "471000", "class10_code": "471010", "city_code": "4720100", "lat": 26.21, "lon": 127.68},
 ]
 DEFAULT_CITY = "tokyo"   # id from CITIES; each device can override in Settings
 
@@ -66,7 +69,8 @@ NEWS_MAX_PER_CATEGORY = 15   # max headlines kept per column (alerts + Google Ne
 # signal a genuinely severe event. Usually empty — it lights up only when it matters,
 # and those items are pinned to the top of the main-news column, highlighted.
 ALERT_FEED = "https://unnerv.jp/@UN_NERV.rss"
-ALERT_KEYWORDS = ["特別警報", "津波", "緊急地震速報", "噴火", "Ｊアラート", "Jアラート", "記録的短時間大雨"]
+# not a bare 噴火: that also matches the routine 噴火に関する火山観測報 of 諏訪之瀬島 & co.
+ALERT_KEYWORDS = ["特別警報", "危険警報", "津波", "緊急地震速報", "噴火警報", "噴火速報", "Ｊアラート", "Jアラート", "記録的短時間大雨"]
 # A post matching a key here is pinned only if its text also contains the value.
 # NERV posts every 緊急地震速報 予報 bulletin (【緊急地震速報 第N報】, routine, and the
 # quake screen already shows it); only its 警報 post carries 強い揺れに警戒.
@@ -88,6 +92,12 @@ ALERT_REFRESH = 60
 # and 記録的短時間大雨 fires several times a season. Matched against the full toot
 # text; a post announcing a lift (解除) never banners.
 ALERT_BANNER_KEYWORDS = ["大津波警報", "津波警報", "津波注意報", "特別警報", "Ｊアラート", "Jアラート", "噴火警報"]
+
+# --- 気象警報・注意報 for the device's own city (気象庁, free, no key) -----------
+# Shown next to the city name; a 危険警報 (警戒レベル4) or 特別警報 (5) there also takes
+# the full-width banner. Conditional requests; a change is pushed to the tablets.
+WARNING_REFRESH = 180
+WARNING_MAX_AGE = 3600     # s without a successful fetch: say "unknown", not hours-old warnings
 
 # --- Earthquake (P2P地震情報 v2 WebSocket, free, no key) ---------------------
 P2P_WS_URL = "wss://api.p2pquake.net/v2/ws"
@@ -140,6 +150,9 @@ DEFAULT_LANGUAGE = "ja"   # ja / zh / en (UI chrome only; content stays in its s
 # (e.g. a home-control panel on the LAN). "" = no button. A device that sets its
 # own link in Settings uses that instead; clearing it there falls back to this.
 # A LAN address belongs in config_local.py (see the end of this file), not here.
+# A page on this same host (another port of it) shares one browser process with the
+# dashboard: while it holds a confirm()/alert() open, the dashboard is frozen too —
+# earthquake screen included. Give such a page another hostname, or no dialogs.
 CUSTOM_LINK = ""
 
 # --- Demo -------------------------------------------------------------------
@@ -178,6 +191,10 @@ RADAR_HOURS = 6        # forecast horizon (h); hourly frames after +1 h. JMA's 1
 # (JMA's hourly runs), coarser and less accurate than 1–6.
 RADAR_QUAKE_HOURS = 12
 RADAR_QUAKE_ZOOM = 6
+
+# "Rain in 20 min" next to the city name: the nowcast over the city for the next hour
+# (backend/radar.py fetch_point). Asked for only while a tablet is on.
+RAIN_SOON_REFRESH = 300
 
 # --- Exchange rate (open.er-api.com, free, no key; ~daily rates) -------------
 # The bottom widget shows both directions with decimals: "1 元 = 23.802 円" and

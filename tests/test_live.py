@@ -71,10 +71,25 @@ def test_fx_anime_holiday_still_parse():
     assert run(fetch_holidays())
 
 
-def test_p2p_history_still_parses():
-    from earthquake import fetch_recent_quakes
-    out = run(fetch_recent_quakes(5))
-    assert out and out[0]["hypocenter"]["name"]
+def test_p2p_history_and_tsunami_still_parse(monkeypatch):
+    """One go: a second request for 津波予報 within seconds gets a 429."""
+    import earthquake as E
+    get_list, rows = E._get_list, {}
+
+    async def record(url, **params):
+        rows[url] = await get_list(url, **params)
+        return rows[url]
+
+    async def ignore(_):
+        pass
+
+    monkeypatch.setattr(E, "_get_list", record)
+    svc = E.EarthquakeService("", 120, ignore, on_tsunami=ignore)
+    run(svc.refresh())
+    out = svc.recent
+    assert len(out) == 5
+    assert any(ev["hypocenter"]["name"] and ev["areas"] for ev in out)
+    assert any(E.normalize_tsunami(r) for r in rows[E.P2P_TSUNAMI_URL]), "no 津波予報 in the history parses"
 
 
 def test_jma_quake_fallback_still_parses():

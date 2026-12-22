@@ -70,8 +70,10 @@ def _reset():
         radar._inflight.clear()
         radar._failing = False
         radar._down_until.clear()
-        main.radar_feed.cache.clear()
-        main.radar_feed.fail_ts.clear()
+        radar._failures.clear()
+        for feed in (main.radar_feed, main.rain_feed):
+            feed.cache.clear()
+            feed.fail_ts.clear()
     clear()
     yield
     clear()
@@ -557,19 +559,56 @@ def test_base_view_is_a_dark_jpeg(client, upstream):
     assert all("cyberjapandata.gsi.go.jp/xyz/pale/8/" in u for u in upstream["calls"])
 
 
-def test_a_missing_base_tile_is_blank_map_but_a_missing_rain_tile_is_a_frame_not_out_yet(client, upstream):
-    """GSI has no 淡色地図 tile for open sea: blank map. JMA, though, serves every tile
-    of a published frame over Japan (a 200, transparent when dry — measured over the
-    whole of JAPAN_BBOX at z8 and QUAKE_BOX at z6), so a rain 404 means the frame is
-    still filling in: an image made from it would sit in both caches as "dry" for a day."""
-    rain = radar.rain_tile_url("nowc", "none", B, B, Z, str(X), str(Y))
-    upstream["answers"] = {rain: (404, b""), radar.base_tile_url(Z, str(X), str(Y)): (404, b"")}
-    assert get(client, f"{VIEW}/base.jpg").status_code == 200
+def view_tiles(layer=("nowc", "none", B, B)):
+    """The upstream URLs of every rain tile under VIEW."""
+    (x0, y0, cols, rows), _ = radar._view_grid(TOKYO["lat"], TOKYO["lon"], 1280, 832)
+    return [radar.rain_tile_url(*layer, Z, str(x0 + i), str(y0 + j)) for i in range(cols) for j in range(rows)]
+
+
+def later(monkeypatch, seconds):
+    """Move the caches' clock on (it is asyncio's too, so it has to keep running)."""
+    real = radar.time.monotonic
+    monkeypatch.setattr(radar.time, "monotonic", lambda: real() + seconds)
+
+
+def test_a_missing_base_tile_is_blank_map(client, upstream):
+    """GSI has no 淡色地図 tile for open sea."""
+    upstream["answers"][radar.base_tile_url(Z, str(X), str(Y))] = (404, b"")
+    r = get(client, f"{VIEW}/base.jpg")
+    assert r.status_code == 200 and r.headers["cache-control"] == "public, max-age=86400"
+
+
+def test_a_lost_rain_tile_is_a_hole_for_a_minute_not_a_day(client, upstream, monkeypatch):
+    """One 404 used to take the whole frame out of the loop. But JMA serves every tile of
+    a published frame over Japan (a 200, transparent when dry), so the hole is not "dry"
+    either: kept for a day in the browser and here, it would hide the rain that is there."""
+    tiles = view_tiles()
+    tx, ty, _, _ = city_tile(TOKYO)
+    lost = radar.rain_tile_url("nowc", "none", B, B, Z, str(tx), str(ty))
+    upstream["answers"] = {u: (200, RED) for u in tiles} | {lost: (404, b"")}
+    r = get(client, f"{VIEW}/{LAYER}.png")
+    assert r.status_code == 200 and r.headers["cache-control"] == f"public, max-age={radar.NEGATIVE_TTL}"
+    im = image(r).convert("RGBA")
+    assert im.getpixel((640, 416))[3] == 0 and im.getpixel((0, 0))[3] > 0, "a hole there, the rest drawn"
+    again = get(client, f"{VIEW}/{LAYER}.png").headers["cache-control"]
+    assert 0 < int(again.rpartition("=")[2]) <= radar.NEGATIVE_TTL, "from our cache it was promised for a day"
+
+    upstream["answers"][lost] = (200, RED)
+    later(monkeypatch, radar.NEGATIVE_TTL + 1)
+    r = get(client, f"{VIEW}/{LAYER}.png")
+    assert image(r).convert("RGBA").getpixel((640, 416))[3] > 0, "the hole outlived the 404"
+    assert r.headers["cache-control"] == "public, max-age=86400"
+
+
+def test_a_frame_full_of_holes_is_not_out_yet(client, upstream, monkeypatch):
+    tiles = view_tiles()
+    most = int(len(tiles) * radar.MAX_HOLES)
+    upstream["answers"] = {u: (404, b"") for u in tiles[:most + 1]}
     r = get(client, f"{VIEW}/{LAYER}.png")
     assert r.status_code == 502 and r.headers["cache-control"] == "no-cache"
-    assert not [k for k in radar.images.entries if k.startswith("rain/")], "a half-published frame was kept"
-    radar.cache.clear()                                   # the tile's 404 is only remembered briefly
-    del upstream["answers"][rain]
+    assert not radar.images.entries, "a half-published frame was kept"
+    del upstream["answers"][tiles[most]]
+    later(monkeypatch, radar.NEGATIVE_TTL + 1)                # the tiles' 404s are only remembered briefly
     assert get(client, f"{VIEW}/{LAYER}.png").status_code == 200, "the frame, once out, must show"
 
 
@@ -688,6 +727,101 @@ def test_a_404_tile_is_briefly_remembered(upstream, monkeypatch):
 
 
 # --------------------------------------------------------------------------
+# Rain over the city in the next hour (/api/weather/rain)
+# --------------------------------------------------------------------------
+BLUE = (33, 140, 255, 255)           # hrpns 5–10 mm/h
+
+
+@pytest.mark.parametrize("color,mm", [
+    ((242, 242, 255, 255), 0.5), ((160, 210, 255, 255), 1), (BLUE, 5), ((180, 0, 104, 255), 80),
+    ((33, 140, 255, 0), 0),          # transparent, whatever its colour bytes say
+    ((1, 2, 3, 255), 0),             # not one of JMA's classes
+])
+def test_a_tile_colour_is_a_rain_class(color, mm):
+    assert radar._rain_at(png(color), 128, 128) == mm
+    assert radar._rain_at(png(color), 0, 255) == mm, "the window is cut off at the tile's edge"
+
+
+def test_a_stray_echo_is_not_rain():
+    r = radar.POINT_RADIUS
+    assert radar._rain_at(png(BLUE, block=(100, 100, 101, 101)), 100, 100) == 0
+    assert radar._rain_at(png(BLUE, block=(99, 99, 102, 102)), 100, 100) == 0
+    quarter = (100 - r, 100 - r, 103 - r, 101 + r)              # 3 of the window's 9 columns: a cell moving in
+    assert radar._rain_at(png(BLUE, block=quarter), 100, 100) == 5
+    assert radar._rain_at(png(BLUE, block=quarter), 100 + 2 * r, 100) == 0, "beside the city, not over it"
+
+
+def point_tile(ahead):
+    """The z10 tile over Tokyo `ahead` minutes after NEWEST (0 = the observation)."""
+    x, y, _, _ = city_tile(TOKYO, radar.POINT_ZOOM)
+    return radar.rain_tile_url("nowc", "none", stamp(NEWEST), stamp(NEWEST + mins(ahead)),
+                               str(radar.POINT_ZOOM), str(x), str(y))
+
+
+def test_point_rain_is_the_observation_then_the_next_hour(upstream, monkeypatch):
+    fake_lists(monkeypatch)
+    _, _, px, py = city_tile(TOKYO, radar.POINT_ZOOM)
+    upstream["answers"][point_tile(20)] = (200, png(BLUE, block=(px - 4, py - 4, px + 5, py + 5)))
+    points = run(radar.fetch_point(TOKYO))
+    t0 = int(NEWEST.timestamp())
+    assert points == [{"ts": t0 + 600 * i, "mm": 5 if i == 2 else 0} for i in range(7)]
+    assert sorted(upstream["calls"]) == sorted(point_tile(m) for m in range(0, 61, 10))
+
+
+@pytest.mark.parametrize("answer", [(404, b""), (500, b""), httpx.ConnectError("down")])
+def test_point_rain_without_its_observation_is_a_failure_not_a_dry_sky(upstream, monkeypatch, answer):
+    fake_lists(monkeypatch)
+    upstream["answers"][point_tile(0)] = answer
+    with pytest.raises(ValueError):
+        run(radar.fetch_point(TOKYO))
+
+
+def test_an_undecodable_point_tile_is_not_kept(upstream, monkeypatch):
+    """Cut off after its header a PNG still looks like one, and a tile lives for hours."""
+    fake_lists(monkeypatch)
+    upstream["answers"][point_tile(0)] = (200, png(BLUE)[:60])
+    with pytest.raises(Exception):
+        run(radar.fetch_point(TOKYO))
+    del upstream["answers"][point_tile(0)]
+    assert len(run(radar.fetch_point(TOKYO))) == 7
+
+
+def test_point_rain_leaves_out_what_it_does_not_know(upstream, monkeypatch):
+    fake_lists(monkeypatch)
+    upstream["answers"][point_tile(30)] = (404, b"")
+    minutes = [(p["ts"] - NEWEST.timestamp()) / 60 for p in run(radar.fetch_point(TOKYO))]
+    assert minutes == [0, 10, 20, 40, 50, 60], "a missing forecast tile must not read as 0 mm"
+
+
+def test_point_rain_needs_an_observation(upstream, monkeypatch):
+    async def lists(url):
+        return [] if url == radar.N1_URL else n2_list()
+    monkeypatch.setattr(radar, "_get_json", lists)
+    with pytest.raises(ValueError):
+        run(radar.fetch_point(TOKYO))
+
+
+def test_rain_route_never_serves_an_old_observation_as_now(client, upstream, monkeypatch):
+    """The feed keeps its last good list through an outage; "rain in 20 min" from two
+    hours ago is wrong, not stale."""
+    fake_lists(monkeypatch)
+    now = {"t": NEWEST.timestamp() + radar.POINT_MAX_AGE}
+    monkeypatch.setattr(main.time, "time", lambda: now["t"])
+    points = get(client, "/api/weather/rain", params={"city": "tokyo"}).json()
+    assert len(points) == 7 and set(points[0]) == {"ts", "mm"}
+    fake_lists(monkeypatch, fail=True)
+    now["t"] += 1
+    assert get(client, "/api/weather/rain", params={"city": "tokyo"}).json() == []
+
+
+def test_rain_route_cold_failure_is_an_empty_list(client, monkeypatch):
+    fake_lists(monkeypatch, fail=True)
+    r = get(client, "/api/weather/rain", params={"city": "nope"})
+    assert r.status_code == 200 and r.json() == []
+    assert set(main.rain_feed.fail_ts) == {config.DEFAULT_CITY}, "junk cities must share one key"
+
+
+# --------------------------------------------------------------------------
 # Proxy internals: coalescing, timeout, size cap, byte-bounded LRU
 # --------------------------------------------------------------------------
 def test_concurrent_misses_share_one_upstream_fetch(monkeypatch):
@@ -733,8 +867,8 @@ def test_a_hung_upstream_is_cut_off(monkeypatch):
 
 
 def test_an_unreachable_host_fails_fast_for_a_while(monkeypatch):
-    """One timeout on a host answers its other tiles 502 at once for HOST_COOLDOWN,
-    instead of each of ~600 tiles holding a tablet connection for FETCH_TIMEOUT."""
+    """HOST_FAILURES timeouts in a row answer the host's other tiles 502 at once for
+    HOST_COOLDOWN, instead of each of ~600 holding a tablet connection for FETCH_TIMEOUT."""
     calls = []
 
     async def hang(url):
@@ -744,17 +878,26 @@ def test_an_unreachable_host_fails_fast_for_a_while(monkeypatch):
         return 200, PNG
     monkeypatch.setattr(radar, "_download", hang)
     monkeypatch.setattr(radar, "FETCH_TIMEOUT", 0.05)
-    base = radar.base_tile_url(Z, str(X), str(Y))
-    other = radar.base_tile_url(Z, str(X + 1), str(Y))
+    *slow, other = [radar.base_tile_url(Z, str(X + i), str(Y)) for i in range(radar.HOST_FAILURES + 1)]
     rain = radar.rain_tile_url("nowc", "none", "20261122120500", "20261122120500", Z, str(X), str(Y))
-    assert run(radar.get_tile(base)) == (502, b"")
+    for url in slow:
+        assert run(radar.get_tile(url)) == (502, b"")
+    assert calls == slow, "every one of them had its chance"
     assert run(radar.get_tile(other)) == (502, b"")
-    assert calls == [base], "the cooling-down host was asked again"
+    assert calls == slow, "the cooling-down host was asked again"
     assert run(radar.get_tile(rain)) == (200, PNG), "another host is unaffected"
     radar._down_until["cyberjapandata.gsi.go.jp"] -= radar.HOST_COOLDOWN + 1   # the cooldown runs out
     # (not by patching time.monotonic: that is asyncio's clock too, and wait_for would never fire)
     run(radar.get_tile(other))
     assert calls[-1] == other, "the host is tried again after the cooldown"
+
+
+def test_scattered_timeouts_do_not_cool_the_host_down(upstream):
+    """One slow tile among hundreds blanked the whole radar for half a minute."""
+    tiles = view_tiles()
+    upstream["answers"] = {u: httpx.ReadTimeout("slow") for u in tiles[::2]}
+    assert [run(radar.get_tile(u))[0] for u in tiles[:10]] == [502, 200] * 5
+    assert upstream["calls"] == tiles[:10], "a tile was refused without asking"
 
 
 def mock_client(monkeypatch, handler):

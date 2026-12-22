@@ -163,6 +163,7 @@ async def fetch_alerts(feed_url, keywords, max_n, cond=None, banner_keywords=(),
             "alert": True,
             "banner": any(k in headline for k in banner_keywords) and "解除" not in headline,
         })
-        if len(out) >= max_n:
-            break
-    return out
+    # `max_n` rows, the warnings first in line for them: within half an hour of a tsunami
+    # warning NERV has posted enough 津波観測 to push the warning itself off the list.
+    keep = sorted(out, key=lambda it: not it["banner"])[:max_n]
+    return [it for it in out if it in keep]

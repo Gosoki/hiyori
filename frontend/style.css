@@ -12,10 +12,17 @@
   --temp-hi: #ff7b6b;
   --temp-lo: #6bb6ff;
   --pop: #4aa8ff;
+  --amber: #f0a020;          /* "look here, but nothing is wrong": stale data, forecast frames */
+  --line: rgba(255, 255, 255, 0.07);
 
-  /* JMA 震度 (shindo) intensity palette — escalating severity */
-  --i1: #6c757d; --i2: #2b8a3e; --i3: #f0a020; --i4: #f76707;
-  --i5w: #e8590c; --i5s: #d9480f; --i6w: #c92a2a; --i6s: #a61e4d; --i7: #862e9c;
+  /* weather icons (icons.js) */
+  --wx-sun: #f9b934; --wx-moon: #e9d9a0; --wx-cloud: #cfd2d6; --wx-cloud-dark: #93989f;
+  --wx-drop: #58a9f5; --wx-flake: #e6eef7;
+
+  /* 震度: neighbours checked apart in normal and colour-blind vision on the dark map
+     (the old 4 / 5弱 / 5強 were three nearly equal oranges). 3–5強 carry dark ink. */
+  --i1: #6b7078; --i2: #2484e4; --i3: #35b56a; --i4: #fff2a6;
+  --i5w: #ffb800; --i5s: #f77000; --i6w: #e01230; --i6s: #9a0c44; --i7: #b440e6;
 
   /* Fluid type/space — scale with the smaller viewport dim (vmin), clamped.
      This keeps sizes sane in ANY resolution or orientation. */
@@ -26,6 +33,8 @@
   --fs-xl: clamp(26px, 4.6vmin, 68px);
   --gap: clamp(4px, 0.9vmin, 14px);
   --radius: clamp(8px, 1.4vmin, 16px);
+  /* digits: the Japanese fonts' own are wide and uneven */
+  --num: "Segoe UI", -apple-system, "Helvetica Neue", Roboto, system-ui, sans-serif;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -36,6 +45,7 @@ html, body {
   color: var(--text);
   font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo",
     "Noto Sans CJK JP", "Segoe UI", system-ui, sans-serif;
+  font-weight: 500;          /* Windows' Yu Gothic is a hairline at 400; others have no 500 and stay regular */
   overflow: hidden;
   -webkit-user-select: none;
   user-select: none;
@@ -54,6 +64,7 @@ html, body {
 :lang(en) {
   font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
 }
+body:lang(zh), .news-list:lang(zh) { font-weight: 400; }   /* the Chinese fonts are dark enough without it */
 
 /* ============================ Layout shell ============================ */
 #dashboard {
@@ -65,58 +76,84 @@ html, body {
   gap: var(--gap);
   padding: var(--gap);
 }
+.card {
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  min-width: 0; min-height: 0; overflow: hidden;
+}
 
-/* ---- Severe-alert banner (NERV) ---- */
+/* ---- Severe-alert banner (NERV, and 危険警報 / 特別警報 for this city) ---- */
 /* One grid row that exists only while an alert is live; the panels below shrink to
    make room. Red, big, and a slow pulse on a white wash (opacity only) so it draws
    the eye from across the room without blinking the text itself. */
 #alert-banner {
   position: relative; overflow: hidden;
-  display: flex; align-items: center; gap: var(--gap);
+  z-index: 20;                              /* above the night shade */
+  display: flex; align-items: center; gap: clamp(8px, 1.4vmin, 18px);
   padding: var(--gap) clamp(10px, 1.6vmin, 22px);
-  background: var(--danger); color: #fff;
+  background: #d92b2b; color: #fff;
   border-radius: var(--radius);
   font-size: var(--fs-lg); font-weight: 800; line-height: 1.25;
 }
+#alert-banner .ui-icon { flex: 0 0 auto; height: 1.5em; }
+.b-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 #alert-banner::after { content: ""; position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none;
   animation: pulse-wash 2s ease-in-out infinite; }
 #dashboard.has-alert { grid-template-rows: auto auto auto minmax(0, 1fr) auto; }   /* banner, header, weather, news, bottom */
 
 /* ---- Night dimming (Settings → 夜間減光) ---- */
-/* Dim the panels, not the container: the alert banner is a child of #dashboard and
-   must stay at full brightness, as must the earthquake overlay (outside it). */
-body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
+/* One black layer over the dashboard, not a filter on every panel: a filter makes the
+   tablet re-rasterise the panel for each change under it. The alert banner sits above
+   it and the earthquake overlay far above: those keep their full brightness. */
+body.night::after { content: ""; position: fixed; inset: 0; z-index: 10; background: #000; opacity: 0.55; pointer-events: none; }
+
+/* ---- Icons (icons.js) ---- */
+.wx, .ui-icon { display: block; height: 1em; width: auto; }
+.wx-sun { fill: var(--wx-sun); }
+.wx-ray { fill: none; stroke: var(--wx-sun); stroke-linecap: round; }
+.wx-moon { fill: var(--wx-moon); }
+/* a rim in the card's colour separates the cloud from what is behind it */
+.wx-cloud { fill: var(--wx-cloud); stroke: var(--bg-panel); stroke-width: 4; paint-order: stroke; }
+.wx-cloud.dark { fill: var(--wx-cloud-dark); }
+.wx-drop { fill: none; stroke: var(--wx-drop); stroke-linecap: round; }
+.wx-flake { fill: none; stroke: var(--wx-flake); stroke-width: 2.6; stroke-linecap: round; }
+.wx-bolt { fill: var(--wx-sun); stroke: var(--bg-panel); stroke-width: 3; paint-order: stroke; }
+.wx-fog, .wx-wind { fill: none; stroke: var(--wx-cloud); stroke-width: 4.5; stroke-linecap: round; }
+.wx-wind { stroke-width: 3.5; }
+.wx-arrow { fill: none; stroke: #8a8a8a; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+.ui-line { fill: none; stroke: currentColor; stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ---- Header ---- */
 #topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--gap);
+  gap: clamp(8px, 1.6vmin, 24px);
   padding: 0 clamp(2px, 0.5vmin, 8px);
   --fs-top: clamp(24px, 4vmin, 58px);   /* city name + top-bar icons: between lg and the clock's xl */
 }
-.brand { font-size: var(--fs-top); font-weight: 700; flex: 1 1 0; min-width: 0; }
-#city { cursor: pointer; }
+.brand { display: flex; align-items: center; gap: clamp(8px, 1.6vmin, 24px); flex: 1 1 0; min-width: 0; }
+#city { flex: 0 0 auto; font-size: var(--fs-top); font-weight: 700; cursor: pointer; }
 #city:hover { color: var(--accent); }
 .clock { text-align: center; line-height: 1.05; }
-#time { font-size: var(--fs-xl); font-weight: 700; letter-spacing: 1px; font-variant-numeric: tabular-nums; cursor: pointer; }
-/* equal-width side columns keep the clock dead centre; the 🔗 button then floats
-   in the middle of the gap between the clock and 🗾 */
+#time { font-family: var(--num); font-size: calc(var(--fs-xl) * 1.12); font-weight: 600; letter-spacing: 0.5px; font-variant-numeric: tabular-nums; cursor: pointer; }
+/* equal-width side columns keep the clock dead centre; the link button then floats
+   in the middle of the gap between the clock and the map button */
 .topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--gap); flex: 1 1 0; min-width: 0; }
 #quake-toggle {
-  background: none; border: none; color: var(--text-dim);
-  font-size: var(--fs-top); cursor: pointer; line-height: 1; padding: 0.4vmin;
+  background: none; border: none; color: #c4c4c4;
+  font-size: calc(var(--fs-top) * 1.1); cursor: pointer; line-height: 1; padding: 0.4vmin;
 }
 #quake-toggle:hover { color: var(--text); }
 #quake-toggle.active { color: var(--accent); }
 #link-btn {
-  background: none; border: none; cursor: pointer; line-height: 1; padding: 0.4vmin;
+  background: none; border: none; color: #c4c4c4; cursor: pointer; line-height: 1; padding: 0.4vmin;
   font-size: var(--fs-top); display: flex; align-items: center; margin-inline: auto;
 }
 #link-btn img { width: 1em; height: 1em; object-fit: contain; }
 #today { cursor: pointer; }   /* the today card opens the rain radar */
-/* Live quake feed degraded: a dot on the 🗾 button, since every other symptom of a
+/* Live quake feed degraded: a dot on the map button, since every other symptom of a
    dead upstream is invisible (the dashboard just keeps showing its last-good data).
    Amber = running on the JMA polling fallback (地震情報 only, no EEW); red = no
    source at all. Deliberately small — this must not compete with a real alert. */
@@ -124,64 +161,94 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 #quake-toggle.feed-degraded::after, #quake-toggle.feed-down::after {
   content: ""; position: absolute; top: 0; right: 0;
   width: clamp(6px, 0.9vmin, 11px); height: clamp(6px, 0.9vmin, 11px);
-  border-radius: 50%; background: var(--i3);
+  border-radius: 50%; background: var(--amber);
 }
 #quake-toggle.feed-down::after { background: var(--danger); }
 
-/* ---- Panels ---- */
-.panel {
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--gap) clamp(6px, 1.05vmin, 15px);
-  overflow: hidden;
-  min-height: 0;
+/* ---- Chips: 気象警報 and rain within the hour ---- */
+/* they get what the city name leaves of the left half; weather.js drops what does not fit */
+.chips { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: clamp(4px, 0.8vmin, 12px); overflow: hidden; }
+.chip {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 0.35em;
+  font: inherit; font-size: var(--fs-sm); font-weight: 600; line-height: 1.2; white-space: nowrap;
+  padding: 0.38em 0.85em; border-radius: 999px;
+  border: 1px solid transparent; background: rgba(255, 255, 255, 0.08); color: var(--text);
 }
+button.chip { cursor: pointer; }
+.chip .ui-icon { height: 1.1em; }
+.chip.squeeze { flex: 0 1 auto; min-width: 0; }
+.chip.squeeze span { overflow: hidden; text-overflow: ellipsis; }
+.c-rain { background: rgba(74, 168, 255, 0.18); color: #9fd0ff; }
+/* 気象庁's own colours for the levels; an advisory is only outlined — it is there most days */
+.c-warn.lv2 { background: none; border-color: rgba(255, 210, 0, 0.45); color: #f5d64a; }
+.c-warn.lv3 { background: #e0280c; color: #fff; }
+.c-warn.lv4 { background: #a80adb; color: #fff; }
+.c-warn.lv5 { background: #3d0052; border-color: #c80bff; color: #fff; }
+.c-update { background: var(--accent); color: #0a0a0a; }
+.c-unknown { background: none; border-color: var(--border); color: var(--text-dim); }
+
 .panel-title {
   font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--text-dim);
-  margin-bottom: var(--gap);
+  margin-bottom: clamp(2px, 0.5vmin, 8px);
   letter-spacing: 0.5px;
 }
 
 /* ============================ Weather ============================ */
-.weather-body { display: flex; gap: var(--gap); }
-.weather-right { flex: 1 1 auto; display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
-.today {
-  flex: 0 0 clamp(150px, 24%, 320px);
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: clamp(2px, 0.6vmin, 8px);
-  padding: var(--gap) clamp(6px, 0.95vmin, 14px);
-  background: var(--bg-card);
-  border-radius: var(--radius);
-  min-width: 0;
+#weather {
+  display: grid; gap: var(--gap);
+  grid-template-columns: minmax(240px, 27%) minmax(0, 1fr);
+  grid-template-rows: 1fr auto;
+  grid-template-areas: "today weekly" "today hourly";
 }
-.today .t-icon { font-size: clamp(40px, 8.5vmin, 118px); line-height: 1; }
-.today .t-text { font-size: var(--fs-md); font-weight: 600; }
-.today .t-temps { font-size: var(--fs-lg); font-weight: 700; }
-.today .t-temps .hi { color: var(--temp-hi); }
-.today .t-temps .lo { color: var(--temp-lo); }
-.today .t-pop { font-size: var(--fs-sm); color: var(--pop); }
+.today {
+  grid-area: today;
+  display: flex; flex-direction: column; justify-content: space-between;
+  gap: clamp(4px, 0.9vmin, 14px);
+  padding: clamp(8px, 1.5vmin, 22px) clamp(10px, 1.7vmin, 26px);
+}
 .t-date {
   display: flex; justify-content: space-between; align-items: baseline;
   gap: clamp(6px, 1.5vmin, 20px);
-  font-size: clamp(16px, 2.8vmin, 36px); color: var(--text); font-weight: 700;
+  font-size: clamp(16px, 2.6vmin, 36px); font-weight: 700;
 }
 .t-wd { flex: 0 0 auto; }   /* weekday pinned to the right of the date line */
-.today-main { display: flex; flex-direction: column; gap: clamp(2px, 0.6vmin, 8px); min-width: 0; }
-.t-info { display: flex; flex-direction: column; gap: clamp(2px, 0.6vmin, 8px); min-width: 0; }
+/* icon, temperature, high/low side by side; only a cold snap ("-18.5°", two pictures)
+   on a narrow card sends the last one to a line of its own */
+.t-main { display: flex; flex-wrap: wrap; align-items: center; gap: clamp(2px, 0.5vmin, 8px) clamp(6px, 1.3vmin, 22px); min-width: 0; }
+.t-icon { flex: 0 0 auto; font-size: clamp(44px, min(9vmin, 5.4vw), 124px); line-height: 1; }
+.t-icon .wx-then { height: 0.72em; }        /* "A then B" is two pictures wide */
+.t-now { font-family: var(--num); font-size: clamp(34px, min(7.6vmin, 5vw), 112px); font-weight: 600; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.t-now .dec { font-size: 0.6em; }
+.t-now .deg { font-size: 0.6em; vertical-align: 0.42em; font-weight: 500; margin-left: -0.3em; }   /* above the decimal */
+.t-side { margin-left: auto; text-align: right; display: flex; flex-direction: column; gap: clamp(1px, 0.4vmin, 6px); }
+.t-temps { font-family: var(--num); font-size: var(--fs-md); font-weight: 700; white-space: nowrap; color: var(--text-dim); }
+.no-now .t-temps { font-size: var(--fs-xl); }
+.t-temps .hi { color: var(--temp-hi); }
+.t-temps .lo { color: var(--temp-lo); }
+.t-air { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
+.t-text { font-size: var(--fs-md); font-weight: 600; line-height: 1.35;
+  text-wrap: balance; word-break: auto-phrase;      /* no 「く|もり」 across two lines, no lone last word */
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+/* 降水確率 for the coming 6-hour blocks */
+.t-pops { display: flex; align-items: stretch; gap: clamp(3px, 0.6vmin, 9px); }
+.t-pops .ui-icon { flex: 0 0 auto; align-self: center; height: clamp(14px, 2.2vmin, 30px); color: var(--text-dim); margin-right: clamp(1px, 0.4vmin, 6px); }
+.t-pop { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 1px;
+  padding: clamp(2px, 0.5vmin, 7px) 0; border-radius: calc(var(--radius) * 0.5); background: rgba(255, 255, 255, 0.045); }
+.p-h { font-family: var(--num); font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.15; }
+.p-v { font-family: var(--num); font-size: var(--fs-sm); font-weight: 600; line-height: 1.15; }
+/* 降水確率 stands out by how likely it is (today card, weekly) */
+.pop-lo { color: var(--text-dim); }
+.pop-mid { color: #8cc4ff; }
+.pop-hi { color: #8cc4ff; font-weight: 700; }
+.t-pop.pop-hi { background: rgba(74, 168, 255, 0.24); color: #d6eaff; }
+.t-pop.pop-hi .p-h { color: #a9cdf0; }
 
 .weekly {
-  flex: 1 1 auto;
+  grid-area: weekly;
   display: flex;
-  gap: clamp(2px, 0.6vmin, 10px);
-  min-width: 0;
-  background: var(--bg-card);
-  border-radius: var(--radius);
-  padding: var(--gap) clamp(3px, 0.7vmin, 9px);
+  padding: clamp(5px, 1vmin, 16px) 0;
 }
 .day {
   flex: 1 1 0;
@@ -195,89 +262,87 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
     "icon  icon"
     "temps pop";
   align-items: center;
-  gap: clamp(2px, 0.4vmin, 6px) clamp(3px, 0.7vmin, 10px);
-  padding: clamp(1px, 0.5vmin, 7px) clamp(3px, 0.7vmin, 10px);
+  gap: clamp(2px, 0.7vmin, 10px) clamp(3px, 0.7vmin, 10px);
+  padding: clamp(1px, 0.3vmin, 5px) clamp(6px, 1.3vmin, 20px);
   text-align: center;
   border-left: 1px solid transparent;   /* uniform content box across all columns */
 }
-.day + .day { border-left-color: var(--border); }
+.day + .day { border-left-color: var(--line); }
 /* the 4 corner labels share one size (--fs-sm) so no corner dominates */
 .day .d-wd    { grid-area: wd;    justify-self: end;    font-size: var(--fs-sm); font-weight: 600; }
-.day .d-md    { grid-area: date;  justify-self: start;  font-size: var(--fs-sm); color: var(--text-dim); }
-.day .d-icon  { grid-area: icon;  justify-self: center; font-size: clamp(26px, 6vmin, 84px); line-height: 1; }
-.day .d-temps { grid-area: temps; justify-self: start;  font-size: var(--fs-sm); font-weight: 400; white-space: nowrap; }
+.day .d-md    { grid-area: date;  justify-self: start;  font-family: var(--num); font-size: var(--fs-sm); color: var(--text-dim); }
+.day .d-icon  { grid-area: icon;  justify-self: center; font-size: clamp(28px, 6.4vmin, 90px); line-height: 1; max-width: 100%; }
+.day .d-icon .wx { max-width: 100%; }
+.day .d-icon .wx-then { height: 0.78em; margin: 0.11em 0; }
+.day .d-temps { grid-area: temps; justify-self: start;  font-family: var(--num); font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; }
 .day .d-temps .hi { color: var(--temp-hi); }
-.day .d-temps .lo { color: var(--text-dim); }
+.day .d-temps .lo { color: var(--temp-lo); }
 .day .d-temps .d-sep { color: var(--text-dim); font-weight: 400; }
-.day .d-pop   { grid-area: pop;   justify-self: end;    font-size: var(--fs-sm); color: var(--pop); }
+.day .d-pop   { grid-area: pop;   justify-self: end;    font-family: var(--num); font-size: var(--fs-sm); }
 .day.is-sat .d-wd { color: var(--temp-lo); }
 .day.is-sun .d-wd { color: var(--temp-hi); }
 
-/* today's hourly strip (met.no) */
-.weather-hourly {
-  flex: 0 0 auto;
-  display: flex;
-  gap: clamp(2px, 0.5vmin, 8px);
-  background: var(--bg-card);
-  border-radius: var(--radius);
-  padding: var(--gap) clamp(3px, 0.7vmin, 9px);
-  overflow: hidden;
+/* today's hourly strip (met.no): one grid — hour, icon, temperature line, rain bars.
+   Columns are set by weather.js; the bars' row is gone on a dry day (.is-dry). */
+.hourly {
+  grid-area: hourly;
+  display: grid;
+  grid-template-rows: auto auto clamp(38px, 7.4vmin, 104px) clamp(26px, 4.4vmin, 60px);
 }
-.hour-item {
-  flex: 1 1 0; min-width: 0;
-  display: flex; flex-direction: column; align-items: center;
-  gap: clamp(1px, 0.3vmin, 4px);
-  padding: clamp(1px, 0.4vmin, 5px) 0;
-  border-radius: calc(var(--radius) * 0.5);
-  text-align: center;
-}
-.hour-item.now { background: rgba(255, 255, 255, 0.07); }
-.hour-time { font-size: var(--fs-xs); color: var(--text-dim); }
-.hour-item.now .hour-time { color: var(--accent); }
-.hour-icon { font-size: clamp(15px, 2.7vmin, 34px); line-height: 1; }
-.hour-temp { font-size: var(--fs-sm); font-weight: 600; }
-.hour-precip { font-size: var(--fs-xs); color: var(--pop); line-height: 1; }
+.hourly.is-dry { grid-template-rows: auto auto clamp(38px, 7.4vmin, 104px); }
+.h-bg.night { background: rgba(0, 0, 0, 0.22); }
+.h-bg.now { background: rgba(255, 255, 255, 0.07); }
+.hour-time { padding-top: clamp(4px, 0.8vmin, 12px); font-family: var(--num); font-size: var(--fs-xs); color: var(--text-dim); text-align: center; }
+.hour-time.now { color: var(--text); font-weight: 700; }
+.hour-icon { display: flex; justify-content: center; font-size: clamp(18px, 3.4vmin, 48px); padding-top: clamp(1px, 0.4vmin, 6px); }
+.h-line { min-width: 0; pointer-events: none; }
+.h-line svg { display: block; width: 100%; height: 100%; }
+.h-curve { fill: none; stroke: #b9a58c; stroke-width: 2; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.h-area { fill: rgba(217, 178, 128, 0.09); }
+.hour-band { position: relative; }
+.hour-temp { position: absolute; left: 0; right: 0; margin-bottom: 0.28em; text-align: center;
+  font-family: var(--num); font-size: var(--fs-sm); font-weight: 600; line-height: 1; }
+.hour-temp.hi { color: var(--temp-hi); }
+.hour-temp.lo { color: var(--temp-lo); }
+.hour-precip { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-height: 0; gap: 2px; padding-top: 2px;
+  font-family: var(--num); font-size: var(--fs-xs); line-height: 1; color: #a9cdf0; }
+.hour-precip span { flex: 0 0 auto; white-space: nowrap; }
+.hour-precip i { font-style: normal; font-size: 0.8em; color: var(--text-dim); margin-left: 1px; }
+.hour-precip b { flex: 0 1 auto; width: 46%; min-height: 2px; background: var(--pop); border-radius: 3px 3px 0 0; }
 
 /* ============================ News ============================ */
 #news { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap); min-height: 0; min-width: 0; }
 .news-col {
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--gap) clamp(6px, 1.05vmin, 15px);
+  padding: clamp(6px, 1.1vmin, 18px) clamp(10px, 1.7vmin, 26px) 0;
   display: flex;
   flex-direction: column;
-  min-height: 0;
 }
-.news-list { list-style: none; overflow: hidden; flex: 1; min-height: 0; }
+.news-list { list-style: none; overflow: hidden; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* rows that fit share the height left over (news.js hides the one that would be cut) */
 .news-list li {
+  flex: 1 0 auto;
   display: flex;
-  gap: clamp(5px, 0.9vmin, 14px);
-  align-items: baseline;
-  padding: clamp(3px, 0.7vmin, 11px) 0;
-  border-bottom: 1px solid var(--border);
+  gap: clamp(6px, 1.1vmin, 18px);
+  align-items: center;
+  padding: clamp(4px, 0.75vmin, 12px) 0;
+  border-top: 1px solid var(--line);
   font-size: var(--fs-sm);
   line-height: 1.3;
+  cursor: pointer;
 }
-.news-list li:last-child { border-bottom: none; }
-/* bullet drawn in CSS (not the • glyph) so its size is identical in both columns
-   regardless of the column's content font (Chinese vs Japanese draw • differently) */
-.news-list .n-dot {
-  flex: 0 0 auto; align-self: center;
-  width: clamp(5px, 0.7vmin, 9px); height: clamp(5px, 0.7vmin, 9px);
-  border-radius: 50%; background: var(--accent);
-}
+.news-list li.loading { flex: 0 0 auto; }
 .news-list .n-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .news-list .n-src {
-  flex: 0 1 auto; max-width: 38%;
+  flex: 0 1 auto; max-width: 26%;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   font-size: var(--fs-xs); color: var(--text-dim);
 }
+.news-list .n-ago { flex: 0 0 auto; min-width: 4.6em; text-align: right; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-dim); }
+.news-list .n-ago.fresh { color: var(--accent); }
 /* severe real-time alert (NERV) pinned to the top of the news column */
-.news-list li.n-alert .n-dot {   /* ⚠️ glyph instead of the circle */
-  width: auto; height: auto; border-radius: 0; background: none; align-self: baseline;
-}
-.news-list li.n-alert .n-title { color: var(--danger); font-weight: 700; }   /* single line (trimmed header keeps the detail visible) */
+.news-list li.n-alert { color: var(--danger); }
+.news-list li.n-alert .ui-icon { flex: 0 0 auto; height: 1.15em; }
+.news-list li.n-alert .n-title { font-weight: 700; }   /* single line (trimmed header keeps the detail visible) */
 .loading { color: var(--text-dim); font-size: var(--fs-sm); }
 /* the placeholder only turns red once /api/health confirms that feed is failing —
    an outage should look different from a slow first load, not the same */
@@ -286,114 +351,164 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 /* A panel whose feed has missed three refreshes (health says `stale`): dim its
    content and label it. The last-good data stays — that is the design — but a
    viewer must be able to tell "quiet day" from "this column stopped hours ago". */
+.other-city > * { visibility: hidden; }   /* the city just changed: its forecast is on the way */
 .is-stale { position: relative; }
 .is-stale > * { opacity: 0.5; }
 .is-stale::after {
   content: attr(data-stale);
   position: absolute; top: clamp(3px, 0.6vmin, 8px); right: clamp(5px, 0.9vmin, 12px);
   font-size: var(--fs-xs); line-height: 1.6; padding: 0 0.6em;
-  color: var(--i3); border: 1px solid var(--i3); border-radius: 999px;
+  color: var(--amber); border: 1px solid var(--amber); border-radius: 999px;
   background: var(--bg-panel);
 }
+/* the weather cards have a weekday or an hour in that corner */
+#weather .is-stale::after { top: 50%; right: 50%; transform: translate(50%, -50%); }
+#hourly.is-stale::after { top: auto; bottom: clamp(3px, 0.6vmin, 8px); transform: translateX(50%); }
 
 /* ============================ Bottom bar ============================ */
-/* Mirrors the weather panel: bordered outer panels holding bg-card inner cells.
-   Left panel = 為替 + 祝日 (two stacked cells); right panel = 新番 grid. Both
-   panels stretch to the same height so neither leaves a dead gap. */
-#bottombar { display: grid; grid-template-columns: minmax(clamp(160px, 22%, 300px), max-content) minmax(0, 1fr);   /* left: 22%, wider only if 為替/祝日 would clip (portrait) */
+/* Left card = 為替 + 祝日 (two rows); right card = 新番 grid. Both stretch to the same
+   height so neither leaves a dead gap; the left one lines up with the today card. */
+#bottombar { display: grid; grid-template-columns: minmax(max(240px, 27%), max-content) minmax(0, 1fr);
   gap: var(--gap); min-width: 0; align-items: stretch; }
-.info-panel {
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--gap) clamp(6px, 1.05vmin, 15px);
-  display: flex; flex-direction: column; gap: var(--gap);
-  min-width: 0; overflow: hidden;
-}
+.info-panel { display: flex; flex-direction: column; padding: 0 clamp(10px, 1.7vmin, 26px); }
 .info-cell {
-  flex: 1;                              /* cells split the panel height evenly */
-  background: var(--bg-card);
-  border-radius: var(--radius);
-  padding: clamp(4px, 0.9vmin, 12px) clamp(8px, 1.3vmin, 20px);
-  display: flex; align-items: center; gap: clamp(6px, 1.2vmin, 16px);
+  flex: 1 1 auto;                       /* the rows share what is left over; 為替 has two lines, 祝日 one */
+  padding: clamp(5px, 1vmin, 14px) 0;
+  display: flex; align-items: center; gap: clamp(10px, 1.8vmin, 26px);
   min-width: 0; overflow: hidden;
 }
-.slot-title { flex: 0 0 auto; font-size: var(--fs-sm); color: var(--text-dim); }
+.info-cell + .info-cell { border-top: 1px solid var(--line); }
+.slot-title { flex: 0 0 auto; font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); letter-spacing: 0.5px; }
 .slot-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: clamp(1px, 0.3vmin, 4px); font-size: var(--fs-sm); color: var(--text-dim); }
 .slot-dim { color: var(--text-dim); }
 .fx-line { white-space: nowrap; }
-.fx-n { color: var(--text); font-weight: 600; }
+.fx-n { font-family: var(--num); color: var(--text); font-weight: 600; }
 #holiday-line { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #holiday-line .hl-name { color: var(--temp-hi); font-weight: 700; }   /* holiday name: bold red */
-#holiday-line .hl-n { color: var(--text); font-weight: 600; }
+#holiday-line .hl-n { font-family: var(--num); color: var(--text); font-weight: 600; }
 
-/* 新番: today's schedule as a fixed 3-column grid (≤9 shows), chronological.
-   Single flat panel (no inner card) — the 新番 label sits left of the grid, the
-   grid's rows stay compact and are centered vertically. Long titles clamp to
+/* 新番: today's schedule as a fixed 3-column grid (≤9 shows), chronological. The
+   label sits left of the grid, the rows are centered vertically. Long titles clamp to
    --a-lines lines (JS sets it from the row count). */
-.anime-panel { flex-direction: row; align-items: stretch; gap: clamp(6px, 1.2vmin, 16px); }
-.anime-panel .slot-title { align-self: flex-start; }
+.anime-panel { display: flex; align-items: center; gap: clamp(10px, 1.8vmin, 26px);
+  padding: clamp(6px, 1.1vmin, 18px) clamp(10px, 1.7vmin, 26px); }
 #anime-body {
   flex: 1;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  align-content: center;                /* compact rows, whole block vertically centered */
-  gap: clamp(3px, 0.9vmin, 12px) clamp(8px, 1.4vmin, 22px);
+  align-content: center;
+  gap: clamp(4px, 1vmin, 14px) clamp(10px, 1.8vmin, 28px);
   line-height: 1.25; overflow: hidden;
 }
+#anime-body .slot-dim { grid-column: 1 / -1; }
 #anime-body .a-cell {
   min-width: 0; overflow: hidden; align-self: start;
   display: -webkit-box; -webkit-box-orient: vertical;
   -webkit-line-clamp: var(--a-lines, 1); line-clamp: var(--a-lines, 1);
 }
-#anime-body .a-t { color: var(--text); font-weight: 600; }
+#anime-body .a-t { font-family: var(--num); color: var(--text); font-weight: 600; margin-right: 0.25em; font-variant-numeric: tabular-nums; }
+/* on now: the first half hour of a broadcast */
+#anime-body .on-air { color: var(--text); }
+#anime-body .on-air .a-t { background: var(--accent); color: #0a0a0a; border-radius: 4px; padding: 0 0.35em; }
 
 /* ============================ Earthquake overlay ============================ */
-/* Map fills the whole screen; info floats top-left. Japan sits along the
-   bottom-left→top-right diagonal, so the top-left corner is empty sea. */
+/* The map fills the whole screen and frames the quake inside what the panel and the
+   list leave free (quakeInsets in quake.js). */
 #quake-overlay {
   position: fixed; inset: 0; z-index: 1000;
   background: #141414;
   overflow: hidden;
   animation: quake-in 0.2s ease-out;
-  /* left column (recent-quakes list stacked above the Okinawa inset) — shared metrics */
-  --eq-left: clamp(8px, 1.6vmin, 22px);      /* inset from the left edge */
-  --eq-bottom: clamp(10px, 2vmin, 28px);     /* inset from the bottom edge */
-  --eq-w: clamp(280px, 34%, 560px);          /* recent list width = 地震情報 panel width */
-  --eq-oki: clamp(224px, 35vmin, 448px);     /* Okinawa square side (vmin → width == height) */
+  --eq-left: clamp(8px, 1.6vmin, 22px);      /* inset from the edges */
+  --eq-bottom: clamp(10px, 2vmin, 28px);
+  --eq-w: clamp(290px, 29%, 480px);          /* 地震情報 panel */
+  --eq-list: clamp(210px, 21%, 330px);       /* recent-quakes list */
+  --eq-oki: clamp(170px, 27vmin, 340px);     /* Okinawa inset */
 }
+#quake-overlay.is-live { --eq-w: clamp(340px, 34%, 620px); }   /* a takeover is read from across the room */
 .hidden { display: none !important; }
 @keyframes quake-in { from { opacity: 0; } to { opacity: 1; } }
 
-.quake-map { position: absolute; inset: 0; }
-.japan-svg { width: 100%; height: 100%; }
-.japan-main { position: absolute; inset: 0; }
-.okinawa-inset {
-  position: absolute;                 /* FIXED at the bottom-left corner (SW, where Okinawa is) */
-  left: var(--eq-left);
-  bottom: var(--eq-bottom);
-  width: var(--eq-oki);
-  height: var(--eq-oki);              /* square */
+/* ---- map: the coloured land, then the 震度 labels, then the moving parts, each in a
+   layer of its own so that a wave front does not redraw the country four times a second */
+.quake-map { position: absolute; inset: 0; overflow: hidden; }
+.qm { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+.qm-waves { will-change: transform; }
+/* no ancestor in these: the Okinawa inset repeats the land through <use>, whose copies have none */
+.area { fill: #2d2d2d; }
+.area.i1 { fill: var(--i1); } .area.i2 { fill: var(--i2); } .area.i3 { fill: var(--i3); }
+.area.i4 { fill: var(--i4); } .area.i5w { fill: var(--i5w); } .area.i5s { fill: var(--i5s); }
+.area.i6w { fill: var(--i6w); } .area.i6s { fill: var(--i6s); } .area.i7 { fill: var(--i7); }
+.mesh { fill: none; stroke-linejoin: round; }
+.mesh-area { stroke: #141414; stroke-opacity: 0.55; }
+.mesh-pref { stroke: #0c0c0c; }
+.mesh-coast { stroke: #6a6a6a; stroke-opacity: 0.7; }
+.qm-label rect { stroke: #141414; }
+.qm-label text { text-anchor: middle; font-weight: 800; fill: #fff; }
+.qm-label.i1 rect { fill: var(--i1); } .qm-label.i2 rect { fill: var(--i2); }
+.qm-label.i3 rect { fill: var(--i3); } .qm-label.i4 rect { fill: var(--i4); }
+.qm-label.i5w rect { fill: var(--i5w); } .qm-label.i5s rect { fill: var(--i5s); }
+.qm-label.i6w rect { fill: var(--i6w); } .qm-label.i6s rect { fill: var(--i6s); }
+.qm-label.i7 rect { fill: var(--i7); }
+.qm-label.i3 text, .qm-label.i4 text, .qm-label.i5w text, .qm-label.i5s text { fill: #1a1a1a; }
+.wave-s { fill: #ff4d4d; fill-opacity: 0.1; stroke: #ff5a5a; }
+.wave-p { fill: none; stroke: #d8e6f5; stroke-opacity: 0.8; }
+
+/* epicentre: ✕ with a pulse; the ring is HTML, so its animation never repaints the map */
+.epi { position: absolute; width: 0; height: 0; pointer-events: none; }
+.epi-x {
+  position: absolute; width: clamp(26px, 4.4vmin, 50px); height: clamp(26px, 4.4vmin, 50px);
+  transform: translate(-50%, -50%); fill: none; stroke: #ff3b3b; stroke-width: 4; stroke-linecap: round;
+}
+.epi-x .epi-edge { stroke: #fff; stroke-width: 7; }
+.epi-ring {
+  position: absolute; width: clamp(40px, 7vmin, 80px); height: clamp(40px, 7vmin, 80px);
+  margin: calc(clamp(40px, 7vmin, 80px) / -2); border: 4px solid #ff3b3b; border-radius: 50%;
+  /* stepped, like the banner's pulse: 10 frames a second instead of 60 is a sixth of the
+     compositing on a tablet without a GPU, for the two minutes the screen stands */
+  animation: epi-pulse 1.6s steps(16) infinite; will-change: transform, opacity;
+}
+@keyframes epi-pulse { 0% { transform: scale(0.4); opacity: 1; } 100% { transform: scale(1.7); opacity: 0; } }
+
+/* this tablet's own city */
+.qm-home { position: absolute; width: 0; height: 0; pointer-events: none; }
+.qm-home-dot {
+  position: absolute; width: 12px; height: 12px; margin: -6px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 3px rgba(20, 20, 20, 0.9);
+}
+.qm-home-name {
+  position: absolute; left: 11px; top: 0; transform: translateY(-50%); white-space: nowrap;
+  padding: 0.05em 0.45em; border-radius: 4px; background: rgba(20, 20, 20, 0.82);
+  font-size: var(--fs-xs); font-weight: 700;
+}
+
+.okinawa-inset {                      /* whole-country view only: Okinawa trails far to the southwest */
+  position: absolute;
+  left: var(--eq-left); bottom: var(--eq-bottom);
+  width: var(--eq-oki); height: calc(var(--eq-oki) * 0.87);
   border: 1px solid var(--border);
   border-radius: calc(var(--radius) * 0.6);
-  background: rgba(26, 26, 26, 0.55);
+  background: #181818;
   overflow: hidden;
 }
+.quake-map:not(.is-whole) .okinawa-inset { display: none; }
+.okinawa-inset > svg { width: 100%; height: 100%; display: block; }
+.okinawa-inset .epi-ring { width: 30px; height: 30px; margin: -15px; border-width: 3px; }
+.okinawa-inset .epi-x { width: 20px; height: 20px; }
 .okinawa-label {
   position: absolute; top: clamp(2px, 0.6vmin, 6px); left: clamp(5px, 0.9vmin, 9px);
   font-size: var(--fs-xs); color: var(--text-dim);
 }
 
+/* ---- panel */
 .quake-panel {
   position: absolute;
   bottom: clamp(10px, 2vmin, 28px);
   right: clamp(10px, 2vmin, 28px);
-  width: var(--eq-w);            /* same width as the recent-quakes list */
-  max-height: 82%;
+  width: var(--eq-w);
+  max-height: 84%;
   display: flex; flex-direction: column;
-  /* near-opaque, no backdrop blur: it sits over a looping rain layer and a pulsing
-     epicentre, and a blur would be re-read under it every frame */
-  background: rgba(26, 26, 26, 0.94);
+  background: #1a1a1a;              /* opaque: what moves on the map is not blended in under it */
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
@@ -401,22 +516,24 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
 }
 
 .quake-banner {
+  position: relative; flex: 0 0 auto;
   padding: clamp(8px, 1.4vmin, 18px) clamp(12px, 1.8vmin, 24px);
-  font-size: var(--fs-lg);
-  font-weight: 800;
-  letter-spacing: 1px;
-  display: flex; align-items: baseline; flex-wrap: wrap; gap: clamp(4px, 0.8vmin, 12px);
-  color: #fff;
-  background: var(--i3);
-  flex: 0 0 auto;
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 clamp(8px, 1.2vmin, 16px);
+  font-size: var(--fs-lg); font-weight: 800; letter-spacing: 1px;
+  color: #fff; background: #383838;
 }
-.quake-banner .quake-sub { font-size: var(--fs-sm); font-weight: 600; opacity: 0.92; }
+.quake-banner.warning { background: #c8102e; }
+.quake-banner.forecast { background: #ffb800; color: #1a1a1a; }
+.quake-banner.cancelled { background: #4a4a4a; }
+.quake-serial { margin-left: auto; font-size: var(--fs-sm); font-weight: 700; letter-spacing: 0; opacity: 0.92; }
+.quake-sub { flex: 1 0 100%; font-size: var(--fs-sm); font-weight: 600; letter-spacing: 0; opacity: 0.92; }
+.quake-banner.warning .quake-sub { font-size: var(--fs-md); font-weight: 700; opacity: 1; }
 /* EEW pulse: a white wash whose OPACITY animates (compositor-only), not a
    `filter: brightness` on the banner itself — that repainted the text run at
    60 fps for the whole hold on a tablet that may have no GPU acceleration. */
-.quake-banner { position: relative; }
 .quake-banner::after { content: ""; position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
-#quake-overlay.is-eew .quake-banner::after { animation: pulse-wash 1s ease-in-out infinite; }
+#quake-overlay.is-warning .quake-banner::after { animation: pulse-wash 1s steps(5) infinite; }
+@keyframes pulse-wash { 0%, 100% { opacity: 0; } 50% { opacity: 0.3; } }
 /* Every system takeover (EEW 警報・予報 and 地震情報, not a 🗾 browse): a thin caution-tape frame. A pseudo-element, so it takes no
    layout space; border-image with slice = border width shows the stripes 1:1. */
 #quake-overlay.is-live::after {
@@ -424,7 +541,6 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   border: 8px solid #f5c400;
   border-image: repeating-linear-gradient(-45deg, #f5c400 0 12px, #111 12px 24px) 8;
 }
-@keyframes pulse-wash { 0%, 100% { opacity: 0; } 50% { opacity: 0.3; } }
 
 .quake-close {
   position: absolute;
@@ -434,8 +550,6 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   height: clamp(40px, 5.5vmin, 66px);
   border-radius: 50%;
   border: 1px solid var(--border);
-  /* near-opaque, no backdrop blur: it sits over a looping rain layer and a pulsing
-     epicentre, and a blur would be re-read under it every frame */
   background: rgba(26, 26, 26, 0.94);
   color: #fff;
   font-size: var(--fs-md);
@@ -443,49 +557,107 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   cursor: pointer;
   z-index: 60;            /* above the EEW caution-tape frame (50): it may sit on the edge */
 }
-.quake-close:hover { background: rgba(40, 48, 60, 0.92); }
+.quake-close:hover { background: rgba(58, 58, 58, 0.94); }
+.quake-zoom { right: clamp(60px, 9vmin, 104px); padding: 0; }   /* beside ✕, placed by alignQuakeClose */
+.quake-zoom svg { width: 46%; height: 46%; display: block; margin: auto; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.quake-zoom .z-out, .quake-zoom.zoomed .z-in { display: none; }
+.quake-zoom.zoomed .z-out { display: inline; }
 
 .quake-panel-body {
   padding: clamp(10px, 1.6vmin, 22px) clamp(12px, 1.8vmin, 24px);
   display: flex; flex-direction: column; gap: clamp(8px, 1.4vmin, 18px);
   overflow: auto; min-height: 0;
 }
-.quake-intensity { display: flex; align-items: center; gap: clamp(8px, 1.4vmin, 20px); }
+.quake-panel-body > * { flex: 0 0 auto; }
+.quake-hero { display: flex; align-items: center; gap: clamp(10px, 1.8vmin, 24px); }
+.quake-hero-text { min-width: 0; flex: 1; }
 .intensity-badge {
-  width: clamp(64px, 11vmin, 130px); height: clamp(64px, 11vmin, 130px);
+  width: clamp(72px, 12vmin, 140px); height: clamp(72px, 12vmin, 140px);
   border-radius: var(--radius);
-  display: flex; align-items: center; justify-content: center;
-  font-size: clamp(30px, 6vmin, 74px); font-weight: 900; color: #fff;
-  text-shadow: 0 2px 8px rgba(0,0,0,0.45);
+  display: flex; align-items: baseline; justify-content: center;
+  font-size: clamp(46px, 8.4vmin, 98px); line-height: clamp(72px, 12vmin, 140px); font-weight: 900; color: #fff;
   background: var(--i1);
   flex: 0 0 auto;
 }
+.is-live .intensity-badge {
+  width: clamp(88px, 16vmin, 190px); height: clamp(88px, 16vmin, 190px);
+  font-size: clamp(60px, 11.4vmin, 134px); line-height: clamp(88px, 16vmin, 190px);
+}
+.intensity-badge small { font-size: 0.46em; font-weight: 800; }
 .intensity-caption { font-size: var(--fs-sm); color: var(--text-dim); }
+.q-place { font-size: var(--fs-lg); font-weight: 800; line-height: 1.25; overflow-wrap: anywhere; }
+.is-live .q-place { font-size: clamp(21px, 3.7vmin, 50px); }
+.q-tag {
+  margin-left: 0.5em; padding: 0.05em 0.45em; border: 1px solid #777; border-radius: 4px;
+  font-size: var(--fs-xs); font-weight: 600; color: var(--text-dim); vertical-align: middle; white-space: nowrap;
+}
+.q-forecast { font-size: var(--fs-xs); color: var(--text-dim); }
 
-.quake-info { display: flex; flex-direction: column; gap: clamp(3px, 0.8vmin, 10px); }
-.qi-row { display: flex; align-items: baseline; gap: clamp(6px, 1vmin, 14px); font-size: var(--fs-md); }
-.qi-key { flex: 0 0 34%; color: var(--text-dim); font-size: var(--fs-sm); }
-.qi-val { font-weight: 700; }
+/* seconds until the S wave: with the 震度, the one thing to read at a glance */
+.q-arrival {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: clamp(4px, 0.8vmin, 10px) clamp(10px, 1.6vmin, 20px);
+  border-radius: calc(var(--radius) * 0.7);
+  background: #fff; color: #141414;
+}
+.q-arrival-label { font-size: var(--fs-md); font-weight: 700; }
+.q-arrival-count { font-size: var(--fs-md); font-weight: 700; white-space: nowrap; }
+.q-arrival-count b {
+  font-size: clamp(38px, 7.4vmin, 92px); font-weight: 900; line-height: 1; margin-right: 0.12em;
+  font-variant-numeric: tabular-nums;
+}
+.q-arrival.arrived { background: #c8102e; color: #fff; padding: clamp(7px, 1.2vmin, 14px) clamp(10px, 1.6vmin, 20px); }
+.q-arrival.arrived .q-arrival-count { display: none; }
+
+.q-tsunami {
+  padding: clamp(6px, 1vmin, 12px) clamp(10px, 1.6vmin, 20px);
+  border-radius: calc(var(--radius) * 0.7);
+  font-size: var(--fs-md); font-weight: 700;
+}
+.q-tsunami.calm { background: #2c2c2c; font-size: var(--fs-sm); font-weight: 600; }
+.q-tsunami.watch { background: #ffe14d; color: #1a1a1a; }
+.q-tsunami.warning { background: #e01230; color: #fff; font-size: var(--fs-lg); }
+.q-tsunami.major { background: #a020c8; color: #fff; font-size: var(--fs-lg); }
+.q-tsunami.watch, .q-tsunami.warning, .q-tsunami.major { order: -1; }
+
+.quake-info { display: flex; gap: clamp(8px, 1.4vmin, 20px); }
+.quake-info > div { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
+.qi-key { color: var(--text-dim); font-size: var(--fs-xs); }
+.qi-val { font-weight: 700; font-size: var(--fs-md); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.is-live .qi-val { font-size: var(--fs-lg); }
+
+.q-here {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: clamp(5px, 0.8vmin, 10px) clamp(10px, 1.6vmin, 20px);
+  border: 1px solid #4a4a4a; border-radius: calc(var(--radius) * 0.7);
+  font-size: var(--fs-md); font-weight: 700;
+}
 
 .quake-regions { display: flex; flex-direction: column; }
-.quake-note { color: var(--text-dim); font-size: var(--fs-md); }
 .shindo-group {
   display: flex; align-items: center;
   gap: clamp(6px, 1.2vmin, 14px);
   padding: clamp(3px, 0.6vmin, 8px) 0;
-  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border);
 }
-.shindo-group:last-child { border-bottom: none; }
-.shindo-names { font-size: var(--fs-sm); line-height: 1.3; }
+.shindo-names { font-size: var(--fs-sm); line-height: 1.35; word-break: keep-all; overflow-wrap: anywhere; }
 .r-badge {
-  min-width: clamp(24px, 3.4vmin, 44px); padding: 0 clamp(3px, 0.5vmin, 7px);
-  height: clamp(24px, 3.4vmin, 44px);
+  min-width: clamp(26px, 3.6vmin, 46px); padding: 0 clamp(3px, 0.5vmin, 7px);
+  height: clamp(26px, 3.6vmin, 46px);
   border-radius: calc(var(--radius) * 0.45);
   display: inline-flex; align-items: center; justify-content: center;
-  font-weight: 800; color: #fff; font-size: var(--fs-xs);
+  font-weight: 800; color: #fff; font-size: var(--fs-sm);
   flex: 0 0 auto;
 }
-.quake-remaining { color: var(--text-dim); font-size: var(--fs-xs); }
+
+/* what is left of the hold: a bar, moved once a second with the number */
+.quake-foot {
+  flex: 0 0 auto; display: flex; align-items: center; gap: clamp(8px, 1.2vmin, 16px);
+  padding: 0 clamp(12px, 1.8vmin, 24px) clamp(8px, 1.4vmin, 16px);
+}
+.quake-bar { flex: 1; height: 4px; border-radius: 2px; background: #3a3a3a; overflow: hidden; }
+.quake-bar i { display: block; height: 100%; background: #f5c400; transform-origin: left; }
+.quake-remaining { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 
 /* recent-quakes browse list (🗾 mode) — top-left corner. Top-anchored + auto
    height: grows downward, never needs a scrollbar. Okinawa sits at bottom-left. */
@@ -493,7 +665,7 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   position: absolute;
   left: var(--eq-left);
   top: var(--eq-left);
-  width: var(--eq-w);
+  width: var(--eq-list);
   display: flex; flex-direction: column; gap: clamp(4px, 0.7vmin, 8px);
 }
 .rq-title { font-size: var(--fs-xs); color: var(--text-dim); padding: 0 2px clamp(2px, 0.5vmin, 6px); }
@@ -502,35 +674,24 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   padding: clamp(5px, 0.9vmin, 11px) clamp(7px, 1vmin, 13px);
   border: 1px solid var(--border);
   border-radius: calc(var(--radius) * 0.6);
-  /* near-opaque instead of a backdrop blur: five of these over a 40k-point SVG
-     with a pulsing epicentre were five blur surfaces re-read every frame */
   background: rgba(26, 26, 26, 0.94);
   cursor: pointer;
 }
-.rq-item.active { border-color: var(--accent); background: rgba(74, 168, 255, 0.16); }
-.rq-text { min-width: 0; }
+.rq-item.active { border-color: #9a9a9a; background: rgba(62, 62, 62, 0.94); }
+.rq-text { min-width: 0; flex: 1; }
 .rq-place { font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rq-time { font-size: var(--fs-xs); color: var(--text-dim); }
+.rq-time { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.rq-mag { font-size: var(--fs-sm); font-weight: 700; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
 
-/* intensity color classes (badges / chips) */
+/* intensity color classes (badges / chips); i0 = no intensity to show */
+.i0 { background: #3a3a3a; }
 .i1 { background: var(--i1); } .i2 { background: var(--i2); }
-.i3 { background: var(--i3); color: #1a1a1a !important; text-shadow: none !important; }
-.i4 { background: var(--i4); } .i5w { background: var(--i5w); }
-.i5s { background: var(--i5s); } .i6w { background: var(--i6w); }
-.i6s { background: var(--i6s); } .i7 { background: var(--i7); }
+.i3 { background: var(--i3); } .i4 { background: var(--i4); }
+.i5w { background: var(--i5w); } .i5s { background: var(--i5s); }
+.i6w { background: var(--i6w); } .i6s { background: var(--i6s); } .i7 { background: var(--i7); }
+.i3, .i4, .i5w, .i5s { color: #1a1a1a !important; }
 
-/* Japan map (SVG) — prefecture fills by intensity + epicenter marker */
-.japan-svg .pref { fill: #2b2b2b; stroke: #101010; stroke-width: 0.03; }
-.japan-svg .pref.i1 { fill: var(--i1); } .japan-svg .pref.i2 { fill: var(--i2); }
-.japan-svg .pref.i3 { fill: var(--i3); } .japan-svg .pref.i4 { fill: var(--i4); }
-.japan-svg .pref.i5w { fill: var(--i5w); } .japan-svg .pref.i5s { fill: var(--i5s); }
-.japan-svg .pref.i6w { fill: var(--i6w); } .japan-svg .pref.i6s { fill: var(--i6s); }
-.japan-svg .pref.i7 { fill: var(--i7); }
-/* rain outlook (JMA colours) between the fills and the epicentre */
-.japan-svg .rain { pointer-events: none; }   /* opacity baked into the image by the backend */
-/* prefecture borders redrawn over the rain (JMA's drizzle colour is near-white) */
-.japan-svg .rain-outline path { fill: none; stroke: #101010; stroke-width: 0.04; pointer-events: none; }
-/* bottom centre, between the Okinawa inset and the 地震情報 panel (portrait: top, below) */
+/* bottom centre, between the Okinawa inset and the 地震情報 panel (portrait: under the list) */
 .quake-rain {
   position: absolute;
   bottom: var(--eq-bottom);
@@ -542,9 +703,6 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   color: var(--text); font-size: var(--fs-sm); font-variant-numeric: tabular-nums;
   white-space: nowrap; pointer-events: none;
 }
-.epi-ring { fill: none; stroke: #ff4d4d; transform-box: fill-box; transform-origin: center; animation: epi-pulse 1.5s ease-out infinite; will-change: transform, opacity; }
-.epi-x { stroke: #ff4d4d; stroke-linecap: round; }
-@keyframes epi-pulse { 0% { transform: scale(0.4); opacity: 1; } 100% { transform: scale(2.4); opacity: 0; } }
 
 /* ============================ Rain radar overlay ============================ */
 /* BELOW the earthquake overlay (1000), like Settings: an open radar must never cover
@@ -586,7 +744,7 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
 }
 .radar-title { font-size: var(--fs-sm); font-weight: 700; color: var(--text-dim); }
-.radar-stale { font-size: var(--fs-sm); font-weight: 700; color: var(--i3); }
+.radar-stale { font-size: var(--fs-sm); font-weight: 700; color: var(--amber); }
 .radar-play { display: flex; flex-direction: column; gap: clamp(6px, 1vmin, 12px); }
 .radar-frame { display: flex; align-items: center; gap: clamp(8px, 1.4vmin, 18px); }
 .radar-time { font-size: var(--fs-xl); font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
@@ -595,18 +753,30 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   padding: 0.15em 0.7em; border-radius: 999px;
   background: var(--accent); color: #0a0a0a;
 }
-.radar-kind.fcst { background: var(--i3); }
+.radar-kind.fcst { background: var(--amber); }
 .radar-kind.err { background: var(--danger); color: #fff; }   /* some tiles of this frame failed */
-/* thin progress bar; the tick marks "now" (newest observed frame) */
+/* thin progress bar; the tick marks "now" (newest observed frame). Drag it to pick a
+   moment: the invisible border makes it a finger's height */
 .radar-progress {
   position: relative; height: clamp(4px, 0.6vmin, 7px);
   border-radius: 999px; background: rgba(255, 255, 255, 0.16);
+  cursor: pointer; touch-action: none;
 }
+.radar-progress::before { content: ""; position: absolute; top: -18px; right: -10px; bottom: -14px; left: -10px; }
 .radar-fill { position: absolute; top: 0; bottom: 0; left: 0; border-radius: inherit; background: var(--text); }
 .radar-now {
   position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px;
   background: var(--accent);
 }
+.radar-legend { display: grid; grid-template-columns: 1fr auto; gap: clamp(2px, 0.5vmin, 6px) clamp(6px, 1vmin, 14px); margin-top: clamp(4px, 0.8vmin, 10px); }
+.radar-colors { display: flex; height: clamp(6px, 0.9vmin, 11px); border-radius: 3px; overflow: hidden; }
+.radar-colors i { flex: 1; }
+.r0 { background: #f2f2ff; } .r1 { background: #a0d2ff; } .r5 { background: #218cff; } .r10 { background: #0041ff; }
+.r20 { background: #faf500; } .r30 { background: #ff9900; } .r50 { background: #ff2800; } .r80 { background: #b40068; }
+/* each number under the left edge of its class, where it begins */
+.radar-scale, .radar-unit { grid-row: 2; font-family: var(--num); font-size: calc(var(--fs-xs) * 0.9); line-height: 1; color: var(--text-dim); }
+.radar-scale { display: flex; }
+.radar-scale span { flex: 1; }
 .radar-status {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   font-size: var(--fs-md); color: var(--text-dim); text-align: center;
@@ -619,92 +789,101 @@ body.night #dashboard > :not(#alert-banner) { filter: brightness(0.45); }
   background: #141414;
 }
 #link-frame { display: block; width: 100%; height: 100%; border: 0; background: #141414; }
-#settings-overlay {
+#settings-overlay, #sheet-overlay {
   /* BELOW the earthquake overlay (1000): a settings panel someone forgot to close
      must never sit on top of an EEW. Above everything else. */
   position: fixed; inset: 0; z-index: 900;
-  background: rgba(0, 0, 0, 0.86);
+  background: rgba(0, 0, 0, 0.8);
   display: flex; align-items: center; justify-content: center;
+  padding: var(--gap);
 }
+/* two columns, so that nothing scrolls on a 768 px high tablet */
 .settings-card {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: auto auto auto auto;
+  gap: clamp(12px, 2.2vmin, 32px) clamp(18px, 3.6vmin, 52px);
+  width: min(96vw, clamp(620px, 118vmin, 1300px));
+  max-height: 96vh; overflow-y: auto;
   background: var(--bg-panel);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: clamp(16px, 3vmin, 40px);
-  min-width: min(84vw, 420px);
-  max-height: 92vh;
-  overflow-y: auto;
+  border-radius: calc(var(--radius) * 1.3);
+  padding: clamp(16px, 3vmin, 44px);
 }
-.settings-card h3 { font-size: var(--fs-lg); margin-bottom: var(--gap); }
-.settings-card label { display: block; color: var(--text-dim); font-size: var(--fs-sm); margin-bottom: var(--gap); }
-.lang-options { display: flex; flex-direction: column; gap: var(--gap); margin-bottom: var(--gap); }
-.lang-options button {
-  padding: clamp(8px, 1.4vmin, 18px) clamp(12px, 2vmin, 26px);
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text);
-  font-size: var(--fs-md);
-  cursor: pointer;
-  text-align: left;
+.settings-card h3 { grid-column: 1 / -1; font-size: var(--fs-lg); line-height: 1.1; }
+.set-city { grid-row: 2 / span 3; }
+.set-wide { grid-column: 1 / -1; }
+.set-group label { display: block; color: var(--text-dim); font-size: var(--fs-sm); margin-bottom: clamp(5px, 1vmin, 14px); }
+.options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(5px, 1vmin, 14px); }
+.options button, .fs-btn, #settings-close {
+  font: inherit; font-size: var(--fs-sm); color: var(--text); cursor: pointer;
+  min-height: clamp(40px, 5.8vmin, 76px); padding: 0 clamp(4px, 0.8vmin, 12px);
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
 }
-.lang-options button.active { border-color: var(--accent); color: var(--accent); }
-.city-options { display: grid; grid-template-columns: repeat(3, 1fr); }
-.city-options button { text-align: center; padding: clamp(8px, 1.4vmin, 16px) clamp(4px, 0.8vmin, 10px); font-size: var(--fs-sm); }
+.options button.active, .fs-btn.active { border-color: var(--accent); background: rgba(74, 168, 255, 0.14); color: #a8d4ff; font-weight: 700; }
 #link-input {
   display: block; width: 100%; box-sizing: border-box;
-  padding: clamp(8px, 1.4vmin, 18px);
+  min-height: clamp(40px, 5.8vmin, 76px); padding: 0 clamp(10px, 1.6vmin, 22px);
   background: var(--bg-card); color: var(--text);
   border: 1px solid var(--border); border-radius: var(--radius);
-  font-size: var(--fs-md); margin-bottom: var(--gap);
+  font: inherit; font-size: var(--fs-sm);
 }
 #link-input:focus { outline: none; border-color: var(--accent); }
 #link-input.invalid { border-color: var(--danger); }
-.fs-btn {
-  width: 100%;
-  padding: clamp(8px, 1.4vmin, 18px);
-  background: var(--bg-card);
-  border: 1px solid var(--border); border-radius: var(--radius);
-  color: var(--text); font-size: var(--fs-md); cursor: pointer;
-  margin-bottom: var(--gap);
+.set-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(5px, 1vmin, 14px); }
+#settings-close { background: var(--accent); border-color: var(--accent); color: #0a0a0a; font-weight: 700; }
+
+/* ============================ Detail sheet ============================ */
+.sheet-card {
+  display: flex; align-items: center; gap: clamp(16px, 3.6vmin, 56px);
+  max-width: min(94vw, clamp(560px, 130vmin, 1500px)); max-height: 92vh; overflow: hidden;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.3);
+  padding: clamp(18px, 3.8vmin, 56px);
 }
-.fs-btn:hover, .fs-btn.active { border-color: var(--accent); color: var(--accent); }
-#settings-close {
-  width: 100%;
-  padding: clamp(8px, 1.4vmin, 18px);
-  background: var(--accent);
-  border: none; border-radius: var(--radius);
-  color: #0a0a0a; font-size: var(--fs-md); font-weight: 700; cursor: pointer;
-}
+.sheet-main { display: flex; flex-direction: column; gap: clamp(8px, 1.8vmin, 26px); min-width: 0; }
+.sheet-title { font-size: clamp(20px, 3.7vmin, 56px); font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; }
+.sheet-meta { font-size: var(--fs-sm); color: var(--text-dim); }
+.sheet-chips { display: flex; flex-wrap: wrap; gap: clamp(6px, 1.2vmin, 18px); }
+.sheet-chips .chip { font-size: var(--fs-md); }
+.sheet-qr-box { flex: 0 0 auto; width: clamp(150px, 32vmin, 420px); text-align: center; display: flex; flex-direction: column; gap: clamp(6px, 1.2vmin, 16px); }
+.sheet-qr-box img { display: block; width: 100%; aspect-ratio: 1; background: #fff; border-radius: var(--radius); }
 
 /* ============================ Portrait: restack ============================ */
 @media (orientation: portrait) {
   #dashboard { grid-template-rows: auto auto minmax(0, 1fr) auto; }   /* weather, news(fills), bottom bar */
 
-  /* weather: today on top (date, then icon beside info), weekly + hourly below */
-  .weather-body { flex-direction: column; }
-  .today { flex: 0 0 auto; }
-  .today-main {
-    flex-direction: row;
-    align-items: center;
-    gap: clamp(12px, 4vw, 44px);
-  }
-  .today .t-icon { font-size: clamp(38px, 10vw, 84px); }
+  /* weather: today on top, weekly + hourly below */
+  #weather { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto; grid-template-areas: "today" "weekly" "hourly"; }
+  .t-icon { font-size: clamp(44px, 11vmin, 124px); }
+  .t-now { font-size: clamp(34px, 9vmin, 112px); }
 
-  /* earthquake: wider info panel (and matching recent list) on the narrow screen */
-  #quake-overlay { --eq-w: clamp(260px, 56%, 700px); }
-  /* the bottom is the Okinawa inset + the 地震情報 panel: rain label goes top centre,
-     or right of the recent-quakes list while that list is up */
-  .quake-rain { top: var(--eq-left); bottom: auto; }
-  .quake-recent:not(.hidden) + .quake-rain {
-    left: calc(var(--eq-left) + var(--eq-w) + clamp(8px, 1.4vmin, 18px));
-    transform: none;
-  }
+  /* earthquake: the panel along the bottom, the list along the top, the map between */
+  #quake-overlay { --eq-w: calc(100% - 2 * var(--eq-left)); --eq-list: clamp(240px, 52%, 420px); }
+  #quake-overlay.is-live { --eq-w: calc(100% - 2 * var(--eq-left)); }
+  .quake-panel { max-height: 48%; }
+  .quake-panel-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-auto-flow: dense; align-items: center; }
+  .quake-panel-body > * { grid-column: 1 / -1; }
+  .quake-panel-body > .quake-hero { grid-column: 1; grid-row: span 2; }
+  .quake-panel-body > .quake-info, .quake-panel-body > .q-here { grid-column: 2; }
+  .okinawa-inset { top: 34%; bottom: auto; }
+  .quake-rain { top: 30%; bottom: auto; left: var(--eq-left); transform: none; }
 }
 
 /* Narrow screens: single news column so headlines stay readable */
 @media (max-width: 640px) {
-  #news { grid-template-columns: 1fr; }
+  #news { grid-template-columns: minmax(0, 1fr); }
+  .news-list .n-src { display: none; }
+  .brand { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .chips { flex: 0 0 auto; width: 100%; }
+  .chip { font-size: var(--fs-xs); padding: 0.3em 0.7em; }
   /* cells too narrow for the 4-corner layout → back to a centered vertical stack */
   .weekly .day { display: flex; flex-direction: column; justify-content: space-between; }
+  #bottombar { grid-template-columns: minmax(0, 1fr); }
+  #anime-body { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hour-precip i { display: none; }              /* "12.5mm" is wider than its column */
+  .radar-info { min-width: 220px; }              /* room between the legend's numbers */
+  .settings-card { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .set-city { grid-row: auto; }
+  .sheet-card { flex-direction: column; }
 }

@@ -70,7 +70,7 @@ async def _anilist(client, now):
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     lo = int(start.timestamp()) - 1                   # airingAt_greater is exclusive
     hi = int(start.timestamp()) + 30 * 3600           # < 06:00 tomorrow
-    rows, seen = [], set()
+    rows, aired = [], {}                              # media id -> its last listed airing
     for page in range(1, 5):                          # a busy day is well under 200 episodes
         r = await client.post(ANILIST, json={"query": _ANILIST_Q,
                                              "variables": {"lo": lo, "hi": hi, "page": page}})
@@ -78,15 +78,18 @@ async def _anilist(client, now):
         p = (r.json().get("data") or {}).get("Page") or {}
         for s in p.get("airingSchedules") or []:
             m = (s or {}).get("media") or {}
-            # JP only (AniList also lists donghua), no adult; a double episode → one row
-            if m.get("isAdult") or m.get("countryOfOrigin") != "JP" or m.get("id") in seen:
+            if m.get("isAdult") or m.get("countryOfOrigin") != "JP":   # no donghua, no adult
                 continue
             names = m.get("title") or {}
             title = (names.get("native") or names.get("romaji") or "").strip()
             if not title or not isinstance(s.get("airingAt"), int):
                 continue
-            seen.add(m.get("id"))
             at = datetime.datetime.fromtimestamp(s["airingAt"], JST)
+            # a double episode is one row; a daily show just after midnight is two —
+            # this morning's and tonight's (24:05)
+            if m.get("id") in aired and at - aired[m.get("id")] < datetime.timedelta(hours=12):
+                continue
+            aired[m.get("id")] = at
             hh = at.hour + (24 if at.date() > start.date() else 0)   # 02:00 tomorrow → 26:00
             rows.append({"time": f"{hh:02d}:{at.minute:02d}", "title": title})
         if not (p.get("pageInfo") or {}).get("hasNextPage"):

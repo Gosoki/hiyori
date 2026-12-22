@@ -2,6 +2,8 @@
 import asyncio
 import datetime
 import functools
+import hashlib
+import io
 import logging
 import os
 import time
@@ -15,7 +17,27 @@ JST = datetime.timezone(datetime.timedelta(hours=9))
 # basicConfig is a no-op when the root logger already has handlers (pytest, an
 # embedding app), so it is safe to run at import.
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+# httpx logs every upstream request at INFO: a line per poll and per map tile
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
+# Polled around the clock, by every tablet and by whatever on this host watches for
+# quakes (one such poller wrote 43,000 access-log lines a day). A successful poll says
+# nothing; a failed one still gets its line.
+QUIET_PATHS = ("/api/earthquake/current", "/api/health")
+
+
+class QuietPolls(logging.Filter):
+    def filter(self, record):
+        try:
+            _client, _method, path, _version, status = record.args
+            return not (int(status) < 400 and path.partition("?")[0] in QUIET_PATHS)
+        except (TypeError, ValueError):       # not an access line
+            return True
+
+
+logging.getLogger("uvicorn.access").addFilter(QuietPolls())
+
+import segno
 import websockets
 from fastapi import FastAPI, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
@@ -23,18 +45,34 @@ from fastapi.staticfiles import StaticFiles
 
 import config
 import radar
+import travel
 from anime import fetch_anime
-from earthquake import EarthquakeService, fetch_recent_quakes, quake_key
+from earthquake import EarthquakeService
 from earthquake_jma import fetch_reports as fetch_jma_reports
 from fx import fetch_fx
 from holiday import fetch_holidays
 from news import fetch_alerts, fetch_news
-from weather import fetch_hourly, fetch_weather
+from warning import fetch_warnings
+from weather import fetch_hourly, fetch_weather, hourly_points
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend")
 
 log = logging.getLogger("hiyori")
 STARTED_AT = time.time()
+
+
+def frontend_build():
+    """Fingerprint of the frontend as deployed. A tablet page stays open for months: it
+    compares this with the one it booted with and reloads itself after an upgrade."""
+    h = hashlib.sha256()
+    for name in sorted(os.listdir(FRONTEND_DIR)):
+        if name.endswith((".html", ".css", ".js")):
+            with open(os.path.join(FRONTEND_DIR, name), "rb") as f:
+                h.update(name.encode() + b"\0" + f.read())
+    return h.hexdigest()[:12]
+
+
+BUILD = frontend_build()
 
 # Latest value from each singleton background loop (one global result, not per-key —
 # those live in the Feed caches below).
@@ -125,7 +163,12 @@ def health(name, stale_after=None):
     return h
 
 
+def jst_date(ts):
+    return datetime.datetime.fromtimestamp(ts, JST).date()
+
+
 FAIL_COOLDOWN = 30   # after a failure, don't re-hit a sick upstream for this long
+WARM_FOR = 24 * 3600   # a key a tablet asked for within this long is refreshed along with the default
 
 
 class Feed:
@@ -143,22 +186,32 @@ class Feed:
     someone looks at it): it joins /api/health on its first fetch, since "never
     asked for" is not an outage, is never flagged stale for sitting unused, and a
     failure nobody re-checks within 10×ttl stops counting as degraded.
+
+    `daily`: the answer says "today", so one from before midnight (JST) is not fresh
+    however young it is.
     """
 
-    def __init__(self, name, ttl, fetch, cold_value, empty_is_failure=False, on_demand=False):
+    def __init__(self, name, ttl, fetch, cold_value, empty_is_failure=False, on_demand=False, daily=False):
         self.name = name
         self.ttl = ttl
         self.fetch = fetch
         self.cold_value = cold_value   # served only before the first success ever
         self.empty_is_failure = empty_is_failure
+        self.daily = daily
         self.cache = {}      # key -> {"data": ..., "ts": ...}
         self.locks = {}      # key -> Lock, collapses concurrent misses into one fetch
         self.fail_ts = {}    # key -> when the last attempt failed
+        self.asked = {}      # key -> (when a tablet last asked for it, args), see keep_warm()
         self.health = FeedHealth(name, forget_after=10 * ttl) if on_demand else health(name, stale_after=3 * ttl)
 
     def _fresh(self, key):
         ent = self.cache.get(key)
-        return ent if ent and time.time() - ent["ts"] <= self.ttl else None
+        now = time.time()
+        if not ent or now - ent["ts"] > self.ttl:
+            return None
+        if self.daily and jst_date(now) != jst_date(ent["ts"]):
+            return None
+        return ent
 
     def _last_good(self, key):
         ent = self.cache.get(key)
@@ -170,6 +223,8 @@ class Feed:
         if ent:
             return ent["data"]
         lock = self.locks.setdefault(key, asyncio.Lock())
+        if lock.locked() and key in self.cache and self.age(key) <= 3 * self.ttl:
+            return self._last_good(key)                # being refreshed right now: don't wait out a slow upstream
         async with lock:
             ent = self._fresh(key)                     # someone may have filled it while we waited
             if ent:
@@ -190,6 +245,29 @@ class Feed:
             self.cache[key] = {"data": data, "ts": time.time()}
             self.health.succeeded()
             return data
+
+    async def ask(self, key, *args):
+        """get() on a tablet's behalf: the key then counts as in use for WARM_FOR."""
+        self.asked[key] = (time.time(), args)
+        return await self.get(key, *args)
+
+    async def keep_warm(self, key, *args):
+        """Refresh `key` (the default) and every key in use, so that a tablet waking up
+        gets current data at once instead of waiting for — or being shown the age of —
+        a city or news source only it uses."""
+        await self.get(key, *args)
+        for k, (ts, a) in list(self.asked.items()):
+            if time.time() - ts > WARM_FOR:
+                del self.asked[k]
+                if k != key:
+                    self.cache.pop(k, None)     # or a failed fetch would bring it back in a week, as today's
+            elif k != key:
+                await self.get(k, *a)
+
+    def age(self, key):
+        """Seconds since the last good fetch of `key`; None before the first."""
+        ent = self.cache.get(key)
+        return time.time() - ent["ts"] if ent else None
 
 
 SEND_TIMEOUT = 5   # seconds a single tablet gets to accept a push before it's dropped
@@ -257,18 +335,38 @@ async def heartbeat_loop():
 
 
 async def on_earthquake(event):
-    enqueue({"type": "earthquake", "event": event})
+    if event.get("kind") == "eew" and not event.get("cancelled"):
+        try:
+            event["wave"] = travel.wave(event, config.CITIES)
+        except Exception:               # noqa: BLE001 - the countdown is an extra; the warning itself must go out
+            log.exception("travel time failed for %s", event.get("id"))
+    enqueue({"type": "earthquake", "event": with_wave_age(event)})
+
+
+def with_wave_age(event):
+    """`event` with wave.age, the seconds since the quake as of NOW: like holdFor, a
+    duration the tablet counts on from, whatever its own clock says."""
+    if not event.get("wave"):
+        return event
+    return {**event, "wave": {**event["wave"], "age": round(time.time() - event["wave"]["origin"], 1)}}
+
+
+async def on_tsunami(tsunami):
+    if tsunami:
+        log.warning("津波予報 in force: %s", tsunami["title"])
+    else:
+        log.info("津波予報 lifted")
+    enqueue({"type": "alerts", "items": pinned_alerts()})
 
 
 eq_service = EarthquakeService(
     config.P2P_WS_URL, config.EARTHQUAKE_HOLD_SECONDS,
     on_earthquake, show_test=config.EARTHQUAKE_SHOW_TEST,
-    recent_cap=config.EARTHQUAKE_RECENT_COUNT,
+    recent_cap=config.EARTHQUAKE_RECENT_COUNT, on_tsunami=on_tsunami,
 )
 
 # fetchers bound to their configured counts (per-city)
 weather_fetch = functools.partial(fetch_weather, weekly_count=config.WEEKLY_COUNT)
-hourly_fetch = functools.partial(fetch_hourly, count=config.HOURLY_COUNT, step=config.HOURLY_STEP)
 
 
 def find_city(cid):
@@ -293,31 +391,56 @@ async def _fetch_ai(sid):
 
 # Per-key caches. Keys are normalized to a configured id before lookup, so a client
 # passing junk can neither miss the cache forever nor grow it without bound.
-weather_feed = Feed("weather", config.WEATHER_REFRESH, weather_fetch, {})
-hourly_feed = Feed("weather.hourly", config.HOURLY_REFRESH, hourly_fetch, [])
+weather_feed = Feed("weather", config.WEATHER_REFRESH, weather_fetch, {}, daily=True)
+hourly_feed = Feed("weather.hourly", config.HOURLY_REFRESH, fetch_hourly, {})
 ai_feed = Feed("news.ai", config.NEWS_REFRESH, _fetch_ai, [], empty_is_failure=True)
 # One entry for the whole country: the frame list does not depend on the city,
 # only the map centre the route adds does.
 radar_feed = Feed("radar", radar.FRAMES_TTL, lambda _key: radar.fetch_frames(),
                   {"now": 0, "frames": []}, on_demand=True)
+# TTL a little under the refresh interval, so that every round of warning_loop refetches
+# (and, for the rain, every poll of a tablet: nothing else refreshes that one)
+warning_feed = Feed("warnings", config.WARNING_REFRESH - 10, fetch_warnings, None)
+rain_feed = Feed("rain.point", config.RAIN_SOON_REFRESH - 10, radar.fetch_point, [], on_demand=True)
 
 
-async def city_weather(feed, cid):
-    c = find_city(cid)                      # unknown id → default city, cached under its canonical id
-    return await feed.get(c["id"], c)
+AI_WAIT = 2.5   # s a news request waits for an AI source that has nothing cached yet
 
 
 async def ai_news(sid):
-    return await ai_feed.get(find_ai_source(sid)["id"])
+    """(headlines, pending). A source used for the first time can take 8 s to answer
+    (hnrss): the main column does not wait for that — `pending` tells the tablet to
+    ask again shortly."""
+    key = find_ai_source(sid)["id"]
+    task = asyncio.ensure_future(ai_feed.ask(key))
+    _background.add(task)                   # keep it alive past this request
+    task.add_done_callback(_background.discard)
+    done, _ = await asyncio.wait({task}, timeout=AI_WAIT)
+    return (task.result(), False) if done else (ai_feed._last_good(key), True)
+
+
+_background = set()
 
 
 async def warm_loop():
-    # Keep the default city warm so first paint is instant. Other cities are
-    # fetched on request and kept fresh by the frontend's own refresh timer.
+    c = find_city(config.DEFAULT_CITY)
     while True:
-        await city_weather(weather_feed, config.DEFAULT_CITY)
-        await city_weather(hourly_feed, config.DEFAULT_CITY)
+        await weather_feed.keep_warm(c["id"], c)
+        await hourly_feed.keep_warm(c["id"], c)
         await asyncio.sleep(min(config.WEATHER_REFRESH, config.HOURLY_REFRESH))
+
+
+async def warning_loop():
+    """気象警報・注意報 of the cities in use; the tablets are told at once when one changes."""
+    c, shown = find_city(config.DEFAULT_CITY), {}
+    while True:
+        await warning_feed.keep_warm(c["id"], c)
+        now = {k: ent["data"] for k, ent in warning_feed.cache.items()}
+        if any(k in shown and shown[k] != v for k, v in now.items()):
+            log.info("warnings changed: %s", {k: [w["name"] for w in v] for k, v in now.items()})
+            enqueue({"type": "warnings"})
+        shown = now
+        await asyncio.sleep(config.WARNING_REFRESH)
 
 
 async def news_loop():
@@ -332,17 +455,44 @@ async def news_loop():
                 health("news.japan").failed(None)
         except Exception as e:
             health("news.japan").failed(e)
-        await ai_news(config.DEFAULT_AI_SOURCE)   # keep the default source warm
+        await ai_feed.keep_warm(find_ai_source(config.DEFAULT_AI_SOURCE)["id"])
         await asyncio.sleep(config.NEWS_REFRESH)
 
 
-def japan_column():
-    """主要ニュース as served: severe alerts pinned first, then Google News Top.
-    Alerts older than ALERT_MAX_AGE are dropped here, at serve time, so the cap
-    holds even while NERV is unreachable and `latest` keeps its last-good rows."""
+TSUNAMI_BELIEVED = 48 * 3600      # as fetch_tsunami(): older than this, a lift was missed
+
+
+def pinned_alerts():
+    """The severe alerts as served and pushed: the 津波予報 in force, then NERV's posts.
+
+    The tsunami state comes from 気象庁's own message (P2P 552), which says when it is
+    lifted: NERV's posts scroll out of its RSS within half an hour while the warning
+    stands, and an old one can outlive the lift. So while P2P is up, NERV's tsunami
+    posts are rows, not the banner. The 552 item has no `ts` on purpose: it ends when
+    it is lifted, not by age. While P2P is down it is only the last we heard: NERV's
+    newer posts go first, and its 解除 (or TSUNAMI_BELIEVED) ends it.
+
+    NERV's are dropped after ALERT_MAX_AGE here, at serve time, so the cap holds even
+    while NERV is unreachable and `latest` keeps its last-good rows."""
     cutoff = time.time() - config.ALERT_MAX_AGE
     alerts = [a for a in (latest["alerts"] or []) if not a.get("ts") or a["ts"] >= cutoff]
-    return (alerts + (latest["japan"] or []))[:config.NEWS_MAX_PER_CATEGORY]
+    tsunami, first = eq_service.tsunami, 0
+    if eq_service.tsunami_known and eq_service.connected:
+        alerts = [{**a, "banner": False} if a.get("banner") and "津波" in a["title"] else a for a in alerts]
+    elif tsunami:
+        newer = [i for i, a in enumerate(alerts) if "津波" in a["title"] and (a.get("ts") or 0) > tsunami["ts"]]
+        first = max([i + 1 for i in newer if alerts[i].get("banner")], default=0)
+        if time.time() - tsunami["ts"] > TSUNAMI_BELIEVED or any("解除" in alerts[i]["title"] for i in newer):
+            tsunami = None
+    if tsunami:
+        alerts.insert(first, {"title": tsunami["title"], "link": "", "source": "気象庁",
+                              "ts": 0, "alert": True, "banner": True})
+    return alerts
+
+
+def japan_column():
+    """主要ニュース as served: severe alerts pinned first, then Google News Top."""
+    return (pinned_alerts() + (latest["japan"] or []))[:config.NEWS_MAX_PER_CATEGORY]
 
 
 def _alert_keys(items):
@@ -374,7 +524,7 @@ async def refresh_alerts(cond):
         log.warning("severe alert(s) now pinned: %s", " | ".join(_alert_keys(fresh)))
     else:
         log.info("severe alerts cleared")
-    enqueue({"type": "alerts", "items": fresh})
+    enqueue({"type": "alerts", "items": pinned_alerts()})
     return True
 
 
@@ -382,23 +532,32 @@ async def alert_loop():
     cond = {}
     while True:
         await refresh_alerts(cond)
-        await asyncio.sleep(config.ALERT_REFRESH)
+        # NERV times out just when it matters (9 times in the half hour after the M7.2 of
+        # 2026-12-18): a few quick retries before going back to the normal pace.
+        await asyncio.sleep(10 if 0 < health("alerts").fails <= 3 else config.ALERT_REFRESH)
+
+
+# After a failure these retry soon, not at the next refresh hours away: a server that
+# boots before the router has its uplink would otherwise leave the panel empty all day.
+RETRY_SOON = 600
 
 
 async def fx_loop():
     while True:
+        ok = False
         try:
             fresh = await fetch_fx(config.FX_BASE, config.FX_QUOTE)
             if fresh:
                 fresh["baseLabel"] = config.FX_BASE_LABEL
                 fresh["quoteLabel"] = config.FX_QUOTE_LABEL
                 latest["fx"] = fresh          # keep last good on error
+                ok = True
                 health("fx").succeeded()
             else:
                 health("fx").failed(None)
         except Exception as e:
             health("fx").failed(e)
-        await asyncio.sleep(config.FX_REFRESH)
+        await asyncio.sleep(config.FX_REFRESH if ok else RETRY_SOON if latest["fx"] else 60)
 
 
 async def anime_loop():
@@ -418,7 +577,7 @@ async def anime_loop():
         if not ok:
             # Jikan blipped (it 504s now and then). Waiting for the next 6h
             # boundary would leave the widget empty/stale for hours — retry soon.
-            await asyncio.sleep(600)
+            await asyncio.sleep(RETRY_SOON if latest["anime"] else 60)
             continue
         # sleep to the next ANIME_REFRESH boundary in JST (00/06/12/18) so the
         # broadcast day rolls right at midnight rather than drifting.
@@ -429,16 +588,18 @@ async def anime_loop():
 
 async def holiday_loop():
     while True:
+        ok = False
         try:
             fresh = await fetch_holidays()
             if fresh:
                 latest["holiday"] = fresh          # keep last good on error
+                ok = True
                 health("holiday").succeeded()
             else:
                 health("holiday").failed(None)
         except Exception as e:
             health("holiday").failed(e)
-        await asyncio.sleep(config.HOLIDAY_REFRESH)
+        await asyncio.sleep(config.HOLIDAY_REFRESH if ok else RETRY_SOON if latest["holiday"] else 60)
 
 
 async def quake_fallback_loop():
@@ -469,7 +630,8 @@ async def quake_fallback_loop():
         # `seen` current, so arming never has to spend a poll learning the feed and
         # a second outage never replays what JMA issued while P2P was fine. It also
         # keeps the feed's health honest instead of frozen at its last outage.
-        await asyncio.sleep(config.EARTHQUAKE_FALLBACK_POLL if active else config.EARTHQUAKE_STANDBY_POLL)
+        await asyncio.sleep(config.EARTHQUAKE_FALLBACK_POLL if active or eq_service.offline_for()
+                            else config.EARTHQUAKE_STANDBY_POLL)
         offline = eq_service.offline_for()
         if offline < config.EARTHQUAKE_FALLBACK_AFTER:
             if active:
@@ -479,9 +641,13 @@ async def quake_fallback_loop():
             log.warning("P2P offline for %ds — falling back to the JMA XML feed "
                         "(地震情報 only; EEW from Wolfx alone)", round(offline))
             active = True
+        if offline and not active and seen:
+            # P2P has just gone: whatever JMA publishes from now on, P2P did not deliver.
+            # Marking it seen here would lose it — leave it for the fallback, if it arms.
+            continue
         try:
             events = await fetch_jma_reports(config.JMA_QUAKE_FEED, seen,
-                                             limit=3 if active else 0, cond=cond)
+                                             limit=20 if active else 0, cond=cond)   # a great quake: a report a minute
             health("earthquake.jma").succeeded()
         except Exception as e:
             health("earthquake.jma").failed(e)
@@ -490,10 +656,15 @@ async def quake_fallback_loop():
             continue                              # P2P is the live source; we only kept `seen` current
         for event in events:
             if eq_service.knows(event):
-                continue                          # P2P already reported it before going down
-            log.warning("JMA fallback: publishing %s %s",
-                        event.get("originTime"), event.get("hypocenter", {}).get("name"))
-            await eq_service.publish(event, source="jma")
+                continue                          # nothing P2P had not reported before going down
+            # Late by the arming delay and a poll or two: still worth a full screen, since
+            # nobody has seen it. Hours old (our own link was down): the 🗾 list only.
+            age = time.time() - event.get("issued", 0)
+            if age < 2 * config.EARTHQUAKE_FALLBACK_AFTER:
+                age = 0
+                log.warning("JMA fallback: publishing %s %s",
+                            event.get("originTime"), event.get("hypocenter", {}).get("name"))
+            await eq_service.publish(event, source="jma", age=age)
 
 
 async def wolfx_eew_loop():
@@ -535,27 +706,19 @@ async def wolfx_eew_loop():
 
 
 async def recent_quake_loop():
-    # Seed the recent-quakes list from P2P history, then keep it fresh. Live WS
-    # events also prepend to eq_service.recent, so this mainly covers startup/gaps.
+    """What the socket did not deliver, over P2P's REST API (EarthquakeService.refresh):
+    the 🗾 list and the 津波予報 in force at startup, a report issued during a gap as
+    soon as the feed is back, and a check now and then that nothing was missed."""
     while True:
         try:
-            recent = await fetch_recent_quakes(config.EARTHQUAKE_RECENT_COUNT)
+            await eq_service.refresh()
             health("earthquake.history").succeeded()
-            if recent:
-                # merge, don't overwrite: a live WS quake not yet in the REST
-                # history (which lags) must not be dropped. Dedup by quake key
-                # (live copy wins), then keep newest-first by origin time.
-                merged = {}
-                for ev in eq_service.recent + recent:
-                    merged.setdefault(quake_key(ev), ev)
-                eq_service.recent = sorted(
-                    merged.values(), key=lambda e: e.get("originTime") or "", reverse=True
-                )[:config.EARTHQUAKE_RECENT_COUNT]
+            wait = 300 if eq_service.tsunami else 1800    # a missed lift must not stand for long
         except Exception as e:
             health("earthquake.history").failed(e)
-        # live WS events keep the list current in real time; this poll only seeds
-        # startup and heals rare WS gaps, so 30 min is plenty (polite to P2P's free API)
-        await asyncio.sleep(1800)
+            wait = 60                                     # a 津波警報 may hide behind it
+        await asyncio.sleep(10)                           # a flapping feed must not hammer the API
+        await eq_service.gap_or(wait)
 
 
 @asynccontextmanager
@@ -573,6 +736,7 @@ async def lifespan(app):
         asyncio.create_task(pump_loop()),
         asyncio.create_task(heartbeat_loop()),
         asyncio.create_task(warm_loop()),
+        asyncio.create_task(warning_loop()),
         asyncio.create_task(news_loop()),
         asyncio.create_task(alert_loop()),
         asyncio.create_task(fx_loop()),
@@ -621,7 +785,9 @@ app = FastAPI(
         "`{\"type\":\"earthquake\",\"event\":{…}}` — on connect, any still-active event is "
         "replayed immediately. See the **earthquake** tag for the event shape. The same "
         "socket carries `{\"type\":\"alerts\",\"items\":[…]}` whenever the pinned severe "
-        "alerts (NERV) change, and a `{\"type\":\"ping\"}` heartbeat every 10 s.\n\n"
+        "alerts change (the 津波予報 in force: no link, `ts` 0; then NERV's posts), "
+        "`{\"type\":\"warnings\"}` when the 気象警報 of a city in use do, and a "
+        "`{\"type\":\"ping\"}` heartbeat every 10 s.\n\n"
         "All tunables live in `config.py`; restart the backend after editing."
     ),
     openapi_tags=TAGS_METADATA,
@@ -629,16 +795,15 @@ app = FastAPI(
 )
 
 
-# Compress before anything else runs, so it wraps every response below. Worth it
-# for exactly one file — japan.geo.json is 600 KB of coordinates that shrinks by
-# ~5× — but the API payloads ride along for free. Below 1 KB compression costs
-# more than it saves.
+# Compress before anything else runs, so it wraps every response below: the map
+# (japan.map.json, 80 KB) and the scripts shrink to about a third. Below 1 KB
+# compression costs more than it saves.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # Generated, effectively immutable asset: regenerating it means re-running
-# tools/build_map.py by hand. A day of caching saves a 600 KB revalidation on every
-# tablet reload, and still picks up a rebuild by the next day.
-LONG_CACHED = {"/japan.geo.json"}
+# tools/build_map.py by hand. A day of caching saves asking for it on every tablet
+# reload, and still picks up a rebuild by the next day.
+LONG_CACHED = {"/japan.map.json"}
 
 
 @app.middleware("http")
@@ -667,7 +832,8 @@ async def api_config():
     same length the backend keeps."""
     return {"language": config.DEFAULT_LANGUAGE, "city": config.DEFAULT_CITY,
             "aiSource": config.DEFAULT_AI_SOURCE, "minScale": config.EARTHQUAKE_MIN_SCALE,
-            "recentCount": config.EARTHQUAKE_RECENT_COUNT, "customLink": config.CUSTOM_LINK}
+            "recentCount": config.EARTHQUAKE_RECENT_COUNT, "customLink": config.CUSTOM_LINK,
+            "build": BUILD}
 
 
 @app.get("/api/health", tags=["ops"], summary="Upstream liveness")
@@ -691,6 +857,7 @@ async def api_health():
         "status": "ok" if not degraded and quake["connected"] else "degraded",
         "degraded": degraded + ([] if quake["connected"] else ["earthquake.live"]),
         "uptime": round(time.time() - STARTED_AT),
+        "build": BUILD,
         "clients": len(clients),
         "quake": quake,
         "feeds": feeds,
@@ -699,8 +866,8 @@ async def api_health():
 
 @app.get("/api/cities", tags=["meta"], summary="Selectable cities")
 async def api_cities():
-    """The cities offered in Settings, as `{id, name}` (configured in `config.CITIES`)."""
-    return [{"id": c["id"], "name": c["city_name"]} for c in config.CITIES]
+    """The cities offered in Settings, as `{id, name, lat, lon}` (configured in `config.CITIES`)."""
+    return [{"id": c["id"], "name": c["city_name"], "lat": c["lat"], "lon": c["lon"]} for c in config.CITIES]
 
 
 @app.get("/api/ai-sources", tags=["meta"], summary="Selectable AI-news sources")
@@ -714,22 +881,74 @@ async def api_ai_sources():
 async def api_weather(city: str = Query(None, description="City id from /api/cities; omitted → DEFAULT_CITY.")):
     """JMA today + weekly forecast for `city`. Cached for `WEATHER_REFRESH`s;
     returns the last-good payload (or `{}` on a cold-start upstream failure)."""
-    return await city_weather(weather_feed, city or config.DEFAULT_CITY)
+    c = find_city(city or config.DEFAULT_CITY)   # unknown id → default city, cached under its canonical id
+    return await weather_feed.ask(c["id"], c)
 
 
 @app.get("/api/weather/hourly", tags=["weather"], summary="Hourly forecast strip")
 async def api_weather_hourly(city: str = Query(None, description="City id from /api/cities; omitted → DEFAULT_CITY.")):
     """met.no hourly points for `city` (`HOURLY_COUNT` points, `HOURLY_STEP`h apart)."""
-    return await city_weather(hourly_feed, city or config.DEFAULT_CITY)
+    c = find_city(city or config.DEFAULT_CITY)
+    return hourly_points(await hourly_feed.ask(c["id"], c), c, config.HOURLY_COUNT, config.HOURLY_STEP)
+
+
+@app.get("/api/weather/warnings", tags=["weather"], summary="気象警報・注意報 in force")
+async def api_weather_warnings(city: str = Query(None, description="City id from /api/cities; omitted → DEFAULT_CITY.")):
+    """`{known, items}`: the warnings and advisories in force for `city`, most severe
+    first, as `{code, name, level, leveled}` (level 2 注意報 / 3 警報 / 4 危険警報 / 5
+    特別警報; `leveled` = the official name carries 「レベルN」). `known: false` when there
+    is no answer from the last `WARNING_MAX_AGE` seconds — which is not "none in force"."""
+    c = find_city(city or config.DEFAULT_CITY)
+    items = await warning_feed.ask(c["id"], c)
+    age = warning_feed.age(c["id"])
+    known = items is not None and age is not None and age <= config.WARNING_MAX_AGE
+    return {"known": known, "items": items if known else []}
+
+
+@app.get("/api/weather/rain", tags=["weather"], summary="Rain over the city in the next hour")
+async def api_weather_rain(city: str = Query(None, description="City id from /api/cities; omitted → DEFAULT_CITY.")):
+    """The 気象庁 nowcast at the city itself as `[{ts, mm}]` (epoch s, mm/h): the newest
+    observation, then +10 … +60 min. `[]` when there is no current one."""
+    c = find_city(city or config.DEFAULT_CITY)
+    points = await rain_feed.get(c["id"], c)
+    return points if radar.point_is_current(points) else []
 
 
 @app.get("/api/news", tags=["news"], summary="News columns (AI + main)")
 async def api_news(ai: str = Query(None, description="AI-source id from /api/ai-sources; omitted → DEFAULT_AI_SOURCE.")):
-    """Returns `{ai, japan}`. `ai` is the chosen AI/tech source group; `japan` is
-    Google News Top with any NERV severe alerts (`alert: true`) pinned to the front.
-    Both keep last-good so a flaky feed never blanks a column."""
-    return {"ai": await ai_news(ai or config.DEFAULT_AI_SOURCE),
-            "japan": japan_column()}
+    """Returns `{ai, aiPending, japan}`. `ai` is the chosen AI/tech source group; `japan`
+    is Google News Top with any NERV severe alerts (`alert: true`) pinned to the front.
+    Both keep last-good so a flaky feed never blanks a column. `aiPending`: the source
+    is still being fetched for the first time — ask again in a few seconds."""
+    items, pending = await ai_news(ai or config.DEFAULT_AI_SOURCE)
+    japan = japan_column()
+    now = time.time()
+    for link in [k for k, ts in served_links.items() if now - ts > QR_LINK_TTL]:
+        del served_links[link]
+    served_links.update((it["link"], now) for it in items + japan if it.get("link"))
+    return {"ai": items, "aiPending": pending, "japan": japan}
+
+
+served_links = {}         # every headline link a tablet was given lately -> when
+QR_LINK_TTL = 6 * 3600    # a wall shows the list it has: up to a poll old, or hours through a Wi-Fi outage
+QR_MAX_URL = 2000   # characters; a code holds ~2,900 bytes, and long before that no phone reads it off a wall
+
+
+def _qr(url):
+    buf = io.BytesIO()
+    segno.make(url, error="l", micro=False).save(
+        buf, kind="svg", border=2, dark="#111", light="#fff", xmldecl=False, svgns=True, omitsize=True)
+    return buf.getvalue()
+
+
+@app.get("/api/news/qr.svg", tags=["news"], summary="QR code of a headline's link")
+async def api_news_qr(u: str = Query(description="The `link` of a headline served by /api/news in the last hours.")):
+    """The wall tablet shows headlines only; this hands the article to a phone. Only
+    links /api/news has handed out: this is not an open QR generator."""
+    if u not in served_links or not u.startswith(("http://", "https://")) or len(u) > QR_MAX_URL:
+        return Response(status_code=404)
+    return Response(await asyncio.to_thread(_qr, u), media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/api/fx", tags=["widgets"], summary="Exchange rate")
@@ -782,11 +1001,11 @@ async def api_radar_quake():
     return {"box": list(radar.QUAKE_BOX), "frames": frames}
 
 
-def _image_response(status, body, media_type):
+def _image_response(status, body, max_age, media_type):
     if status != 200:
         return Response(status_code=status)
     return Response(body, media_type=media_type,
-                    headers={"Cache-Control": f"public, max-age={radar.IMAGE_MAX_AGE}"})
+                    headers={"Cache-Control": f"public, max-age={max_age}"})
 
 
 def _radar_city(city, size):
@@ -812,9 +1031,9 @@ async def api_radar_view_base(city: str, size: str):
          tags=["radar"], summary="City radar: one frame's rain")
 async def api_radar_view_rain(city: str, size: str, product: str, member: str, basetime: str, validtime: str):
     """One frame's rain (a `layer` from `/api/radar/frames`) over the same view as
-    `base.jpg`, transparent where it is dry. JMA does not publish tiles wholly
-    outside its forecast domain (far-offshore sea): that 404 is "no rain here".
-    A real upstream failure is a 502, not cached."""
+    `base.jpg`, transparent where it is dry — or where JMA has no tile, which is then
+    cached for a minute instead of a day. 502, not cached, while the frame is not
+    published yet or upstream fails."""
     v = _radar_city(city, size)
     if not v:
         return Response(status_code=404)
@@ -838,7 +1057,7 @@ def current_event():
     ev = eq_service.active()
     if not ev:
         return None
-    out = dict(ev)
+    out = dict(with_wave_age(ev))
     out["holdFor"] = max(1, round(ev["expiresAt"] - time.time()))
     return out
 
@@ -865,11 +1084,12 @@ async def api_earthquake_latest():
 
 if config.ENABLE_DEMO:
     def _demo_event(kind):
+        struck = time.time() - 6
         base = {
             "kind": kind,
-            "id": "demo",
+            "id": f"demo{struck:.0f}",
             "bulletin": "1",
-            "originTime": "2026/07/02 14:30:00",
+            "originTime": time.strftime("%Y/%m/%d %H:%M:%S", time.gmtime(struck + 9 * 3600)),
             "hypocenter": {"name": "東京湾", "depth": 30, "magnitude": 6.1,
                            "latitude": 35.5, "longitude": 139.8},
             "maxScale": 50,
@@ -887,7 +1107,6 @@ if config.ENABLE_DEMO:
                 {"name": "山梨県", "scale": 20, "label": "2"},
             ],
             "cancelled": False,
-            "receivedAt": "2026-07-02T14:30:05+09:00",
             "expiresAt": time.time() + config.EARTHQUAKE_HOLD_SECONDS,
             "holdFor": config.EARTHQUAKE_HOLD_SECONDS,
         }
@@ -898,7 +1117,7 @@ if config.ENABLE_DEMO:
         """Inject a sample 地震情報 (震度5強) and push it to all screens for `EARTHQUAKE_HOLD_SECONDS`."""
         ev = _demo_event("quake")
         eq_service.current = ev
-        await broadcast({"type": "earthquake", "event": ev})
+        await on_earthquake(ev)
         return {"ok": True}
 
     @app.get("/api/demo/eew", tags=["demo"], summary="Preview an EEW takeover")
@@ -906,7 +1125,7 @@ if config.ENABLE_DEMO:
         """Inject a sample 緊急地震速報 (EEW, red pulse) and push it to all screens."""
         ev = _demo_event("eew")
         eq_service.current = ev
-        await broadcast({"type": "earthquake", "event": ev})
+        await on_earthquake(ev)
         return {"ok": True}
 
 
