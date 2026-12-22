@@ -42,7 +42,7 @@ function hourlyTempsUntilMidnight() {
 }
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
-// how much a 降水確率 should stand out: anything but 0 is coloured, more so the likelier it is
+// how much a 降水確率 should stand out: anything but 0 is coloured, the more vivid the likelier
 const popClass = (pop) => (pop >= 50 ? "pop-hi" : pop >= 30 ? "pop-mid" : pop > 0 ? "pop-lo" : "pop-0");
 const WIND_WORTH_SAYING = 5;   // m/s; below this it is just weather
 
@@ -182,11 +182,14 @@ function smoothPath(pts) {
   return d;
 }
 
-const CURVE_LOW = 0.1, CURVE_SPAN = 0.42;   // the line keeps to this part of its band; the numbers sit above it
-const RAIN_FULL_MM = 10;                    // a point's rain that fills the bar (square-root scale)
+// the line keeps to this part of its band [low, span]; its numbers sit above it, the rain's below
+const CURVE_DRY = [0.1, 0.42], CURVE_WET = [0.3, 0.3];
+// how much of the band a point's rain fills: logarithmic, so that a drizzle shows and 12 mm
+// still differs from 24; 50 mm in two hours fills it
+const rainShare = (mm) => Math.min(1, Math.log1p(mm) / Math.log1p(50));
 
-// Rows of one grid: hour, icon, the temperature line with its numbers, and rain bars
-// (that row only exists when something falls). Everything is placed once and static.
+// Rows of one grid: hour, icon, and the temperature line with its numbers — the rain
+// stands behind that line, so wet or dry the strip is as tall. Placed once and static.
 function renderHourly(list) {
   const el = document.getElementById("hourly");
   el.textContent = "";
@@ -197,10 +200,9 @@ function renderHourly(list) {
   const temps = hours.map((h, i) => (i === 0 && obs && isNum(obs.temp) ? Math.round(obs.temp) : isNum(h.temp) ? h.temp : null));
   const known = temps.filter((v) => v !== null);
   const lo = Math.min(...known), hi = Math.max(...known), range = Math.max(hi - lo, 4);   // 1° of change is not a mountain
-  const level = (v) => CURVE_LOW + CURVE_SPAN * ((v - lo) / range);
-  const wet = hours.some((h) => Number(h.precip) > 0);
+  const [low, span] = hours.some((h) => Number(h.precip) > 0) ? CURVE_WET : CURVE_DRY;
+  const level = (v) => low + span * ((v - lo) / range);
   el.style.gridTemplateColumns = `repeat(${hours.length}, minmax(0, 1fr))`;
-  el.classList.toggle("is-dry", !wet);
 
   const put = (cls, col, row, html = "") => {
     const c = document.createElement("div");
@@ -213,6 +215,10 @@ function renderHourly(list) {
   };
   hours.forEach((h, i) => {
     put("h-bg" + (h.night ? " night" : ""), i + 1, "1 / -1");
+    const mm = Number(h.precip);
+    if (!(mm > 0)) return;
+    put("hour-precip", i + 1, 3, `<span>${mm}<i>mm</i></span>`)
+      .style.setProperty("--k", rainShare(mm).toFixed(2));
   });
   if (known.length > 1) {
     const pts = temps.map((v, i) => (v === null ? null : [i * 100 + 50, 100 - level(v) * 100])).filter(Boolean);
@@ -228,12 +234,6 @@ function renderHourly(list) {
     const cell = put("hour-band", i + 1, 3,
       `<span class="hour-temp${v === hi && hi > lo ? " hi" : v === lo && hi > lo ? " lo" : ""}">${v === null ? "--" : v}</span>`);
     if (v !== null) cell.firstChild.style.bottom = `${(level(v) * 100).toFixed(1)}%`;   // no ° (see weekly)
-    if (wet) {
-      const mm = Number(h.precip);
-      const rain = put("hour-precip", i + 1, 4, mm > 0 ? `<span>${mm}<i>mm</i></span><b></b>` : "");
-      // of what the number above the bar leaves
-      if (mm > 0) rain.lastChild.style.height = `calc((100% - 1.4em) * ${Math.min(1, Math.sqrt(mm / RAIN_FULL_MM)).toFixed(2)})`;
-    }
   });
 }
 

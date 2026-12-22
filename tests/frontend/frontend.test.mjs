@@ -750,15 +750,21 @@ test("every weather picture the backend can name is drawn; an unknown one is lef
   assert.doesNotMatch(ev(`["storm","blizzard","sleet","sun+rain","moon>snow"].map(wxIcon).join("")`), /undefined|NaN/);
 });
 
-test("the hourly strip: 今 is what the station reads, and the rain row exists only when it rains", async (t) => {
+test("the hourly strip: 今 is what the station reads, and rain shares the temperature row", async (t) => {
   const { ev, $, txt } = boot(t);
   await settle();
   const temps = () => [...$("hourly").querySelectorAll(".hour-temp")].map((e) => e.textContent).join(",");
   assert.equal(temps(), "30,28,27,26", "29.6 observed → 30");
   assert.match(txt("hourly"), /0\.2mm/);
+  const rain = [...$("hourly").querySelectorAll(".hour-precip")];
+  assert.equal(rain.length, 1, "only the hour it rains in");
+  assert.equal(rain[0].style.gridRow, $("hourly").querySelector(".hour-band").style.gridRow, "no row of its own");
+  const heights = JSON.parse(ev("JSON.stringify([0.1, 1, 5, 12.5, 24, 50, 80].map(rainShare))"));
+  for (let i = 1; i < 6; i++) assert.ok(heights[i] > heights[i - 1] + 0.1, `heavier rain, higher bar: ${heights}`);
+  assert.equal(heights[6], 1, "and never out of the row");
+  ev("renderHourly(lastHourly)");
   ev("renderHourly(lastHourly.map((h) => ({ ...h, precip: 0 })))");
   assert.equal($("hourly").querySelectorAll(".hour-precip").length, 0);
-  assert.ok($("hourly").classList.contains("is-dry"));
   ev("lastWeather = null; renderHourly([{ hour: 1, temp: null, icon: '', precip: 0 }])");   // nothing known: no line, no NaN
   assert.equal(temps(), "--");
   assert.equal($("hourly").querySelector("svg"), null);

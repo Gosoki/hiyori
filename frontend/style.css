@@ -242,15 +242,15 @@ button.chip { cursor: pointer; }
   padding: clamp(2px, 0.5vmin, 7px) 0; border-radius: calc(var(--radius) * 0.5); background: rgba(255, 255, 255, 0.045); }
 .p-h { font-family: var(--num); font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.15; }
 .p-v { font-family: var(--num); font-size: clamp(14px, min(2.2vmin, 1.7vw), 30px); font-weight: 600; line-height: 1.15; }
-/* 降水確率: grey only at 0, then the bluer the likelier (today card, weekly) */
+/* 降水確率: grey only at 0, then the more vivid the likelier (today card, weekly) */
 .pop-0 { color: var(--text-dim); }
-.pop-lo { color: #6fb1f2; }
-.pop-mid { color: #8cc4ff; font-weight: 700; }
-.pop-hi { color: #a9d4ff; font-weight: 800; }
-.t-pop.pop-lo { background: rgba(74, 168, 255, 0.13); }
-.t-pop.pop-mid { background: rgba(74, 168, 255, 0.26); color: #b9dcff; }
-.t-pop.pop-hi { background: #1f6bb8; color: #fff; }
+.pop-lo { color: #7ba3c8; }
+.pop-mid { color: #58a9f2; font-weight: 700; }
+.pop-hi { color: #1a9bff; font-weight: 800; }
+.t-pop.pop-lo { background: rgba(74, 168, 255, 0.1); }
+.t-pop.pop-mid { background: rgba(26, 130, 245, 0.28); color: #6fb8ff; }
 .t-pop.pop-mid .p-h { color: #a9cdf0; }
+.t-pop.pop-hi { background: #156fd6; color: #fff; }
 .t-pop.pop-hi .p-h { color: #fff; }
 
 .weekly {
@@ -289,14 +289,13 @@ button.chip { cursor: pointer; }
 .day.is-sat .d-wd { color: var(--temp-lo); }
 .day.is-sun .d-wd { color: var(--temp-hi); }
 
-/* today's hourly strip (met.no): one grid — hour, icon, temperature line, rain bars.
-   Columns are set by weather.js; the bars' row is gone on a dry day (.is-dry). */
+/* today's hourly strip (met.no): one grid — hour, icon, temperature line with the rain
+   under it. Columns are set by weather.js. */
 .hourly {
   grid-area: hourly;
   display: grid;
-  grid-template-rows: auto auto clamp(38px, 7.4vmin, 104px) clamp(26px, 4.4vmin, 60px);
+  grid-template-rows: auto auto clamp(38px, 7.4vmin, 104px);
 }
-.hourly.is-dry { grid-template-rows: auto auto clamp(38px, 7.4vmin, 104px); }
 .h-bg.night { background: rgba(0, 0, 0, 0.22); }
 .hour-time { padding-top: clamp(4px, 0.8vmin, 12px); font-family: var(--num); font-size: var(--fs-xs); color: var(--text-dim); text-align: center; }
 .hour-time.now { color: var(--text); font-weight: 700; }
@@ -310,11 +309,14 @@ button.chip { cursor: pointer; }
   font-family: var(--num); font-size: var(--fs-sm); font-weight: 600; line-height: 1; }
 .hour-temp.hi { color: var(--temp-hi); }
 .hour-temp.lo { color: var(--temp-lo); }
-.hour-precip { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-height: 0; gap: 2px; padding-top: 2px;
-  font-family: var(--num); font-size: var(--fs-xs); line-height: 1; color: #a9cdf0; }
-.hour-precip span { flex: 0 0 auto; white-space: nowrap; }
-.hour-precip i { font-style: normal; font-size: 0.8em; color: var(--text-dim); margin-left: 1px; }
-.hour-precip b { flex: 0 1 auto; width: 46%; min-height: 2px; background: var(--pop); border-radius: 3px 3px 0 0; }
+/* rain rises behind the temperature line, higher and more vivid the heavier (--k, 0…1, from
+   weather.js); its top fades out, so no edge runs through a number */
+.hour-precip { align-self: end; display: flex; align-items: flex-end; justify-content: center; margin: 0 14%;
+  height: calc(1.5em + (100% - 1.5em) * var(--k));      /* never lower than its number */
+  --c: 20, 120, 240; --a: calc(0.22 + 0.58 * var(--k));
+  background: linear-gradient(to top, rgba(var(--c), var(--a)), rgba(var(--c), calc(var(--a) * 0.7)) 60%, rgba(var(--c), 0));
+  font-family: var(--num); font-size: var(--fs-xs); font-weight: 600; line-height: 1.5; white-space: nowrap; color: #e6f2ff; }
+.hour-precip i { font-style: normal; font-weight: 400; font-size: 0.8em; margin-left: 1px; }
 
 /* ============================ News ============================ */
 #news { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--gap); min-height: 0; min-width: 0; }
